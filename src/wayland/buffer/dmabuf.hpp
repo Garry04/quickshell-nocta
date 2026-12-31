@@ -151,6 +151,7 @@ public:
 
 	[[nodiscard]] bool isCompatible(const WlBufferRequest& request) const override;
 	[[nodiscard]] WlBufferQSGTexture* createQsgTexture(QQuickWindow* window) const override;
+	void finish() const override;
 
 private:
 	WlDmaBuffer() noexcept = default;
@@ -174,6 +175,9 @@ private:
 
 	friend class LinuxDmabufManager;
 	friend QDebug& operator<<(QDebug& debug, const WlDmaBuffer* buffer);
+
+	// Hands the GL commands submitted so far to the compositor as the dmabuf's write fence.
+	[[nodiscard]] bool attachFence(void* display) const;
 
 	[[nodiscard]] WlBufferQSGTexture* createQsgTextureGl(QQuickWindow* window) const;
 	[[nodiscard]] WlBufferQSGTexture* createQsgTextureVulkan(QQuickWindow* window) const;
@@ -237,9 +241,11 @@ public:
 	);
 
 	bool initRenderFormats(QQuickWindow* window);
+	bool initRenderFormatsFromPlatformDisplay();
 
 private:
 	bool initRenderFormatsGl(QQuickWindow* window);
+	bool initRenderFormatsEgl(EGLDisplay display);
 	bool initRenderFormatsVk(QQuickWindow* window);
 
 	void feedbackDone();

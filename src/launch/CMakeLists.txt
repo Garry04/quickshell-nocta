@@ -4,11 +4,12 @@ qt_add_library(quickshell-launch STATIC
 	parsecommand.cpp
 	command.cpp
 	launch.cpp
+	animfps.cpp
 	main.cpp
 )
 
 target_link_libraries(quickshell-launch PRIVATE
-	Qt::Quick Qt::Widgets CLI11::CLI11 quickshell-build
+	Qt::Quick Qt::CorePrivate Qt::Widgets CLI11::CLI11 quickshell-build
 )
 
 qs_add_pchset(launch

@@ -25,8 +25,10 @@
 #include "../core/qmlglobal.hpp"
 #include "../core/rootwrapper.hpp"
 #include "../ipc/ipc.hpp"
+#include "../window/rendercontrol.hpp"
 #include "build.hpp"
 #include "launch_p.hpp"
+#include "animfps.hpp"
 
 #if CRASH_HANDLER
 #include "../crash/handler.hpp"
@@ -73,6 +75,7 @@ int launch(const LaunchArgs& args, char** argv) {
 	struct {
 		bool useQApplication = false;
 		bool nativeTextRendering = false;
+		bool renderControl = false;
 		bool desktopSettingsAware = true;
 		bool useSystemStyle = false;
 		QString iconTheme = qEnvironmentVariable("QS_ICON_THEME");
@@ -110,6 +113,7 @@ int launch(const LaunchArgs& args, char** argv) {
 				else pragmas.envOverrides.insert(var, val);
 			} else if (pragma == "UseQApplication") pragmas.useQApplication = true;
 			else if (pragma == "NativeTextRendering") pragmas.nativeTextRendering = true;
+			else if (pragma == "RenderControl") pragmas.renderControl = true;
 			else if (pragma == "IgnoreSystemSettings") pragmas.desktopSettingsAware = false;
 			else if (pragma == "RespectSystemStyle") pragmas.useSystemStyle = true;
 			else if (pragma == "DropExpensiveFonts") pragmas.dropExpensiveFonts = true;
@@ -172,6 +176,13 @@ int launch(const LaunchArgs& args, char** argv) {
 	QsPaths::init(shellId, pathId, pragmas.dataDir, pragmas.stateDir, pragmas.cacheDir);
 	QsPaths::instance()->linkRunDir();
 	QsPaths::instance()->linkPathDir();
+
+	// ActivSpot: render control is also switchable from the environment. Dropped right away so
+	// that nothing this shell starts (the lock screen) gets it, nor a relaunch after a crash.
+	if (qEnvironmentVariableIsSet("QS_RENDER_CONTROL")) {
+		pragmas.renderControl = qEnvironmentVariableIntValue("QS_RENDER_CONTROL") == 1;
+		qunsetenv("QS_RENDER_CONTROL");
+	}
 
 	Common::INITIAL_ENVIRONMENT = QProcessEnvironment::systemEnvironment();
 
@@ -292,6 +303,8 @@ int launch(const LaunchArgs& args, char** argv) {
 	LogManager::initThreadLogging();
 	LogManager::initFs();
 
+	setupAnimationFps(app);
+
 	if (args.debugPort != -1) {
 		QQmlDebuggingEnabler::enableDebugging(true);
 		auto wait = args.waitForDebug ? QQmlDebuggingEnabler::WaitForClient
@@ -312,6 +325,8 @@ int launch(const LaunchArgs& args, char** argv) {
 	if (pragmas.nativeTextRendering) {
 		QQuickWindow::setTextRenderType(QQuickWindow::NativeTextRendering);
 	}
+
+	if (pragmas.renderControl) qs::window::WindowRenderControl::setEnabled(true);
 
 	qs::ipc::IpcServer::start();
 	QsPaths::instance()->createLock();
