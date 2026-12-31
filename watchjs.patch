@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Garry04 <54540935+Garry04@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 16:25:39 +0100
+Subject: [PATCH] core: watch JavaScript files imported from QML
+
+Edits to imported .js files reload the config again.
+
+From quickshell-mirror/quickshell#1407 by Ybucaille.
+---
+ src/core/scan.cpp | 16 +++++++++++-----
+ 1 file changed, 11 insertions(+), 5 deletions(-)
+
+diff --git a/src/core/scan.cpp b/src/core/scan.cpp
+index 9f33302e78df5144e568cce1d0dacb141962b114..b6fdba968b8d63dc70605a1cfe2a26ee798877d6 100644
+--- a/src/core/scan.cpp
++++ b/src/core/scan.cpp
+@@ -267,16 +267,22 @@ bool QmlScanner::scanQmlFile(const QString& path, bool& singleton, bool& interna
+ 			continue;
+ 		}
+ 
++		if (import.endsWith(".js") && pathInfo.isFile()) {
++			if (!this->scannedFiles.contains(cpath)) {
++				this->scannedFiles.push_back(cpath);
++				QByteArray jsData;
++				this->readAndHashFile(cpath, jsData);
++			}
++
++			continue;
++		}
++
+ 		if (!pathInfo.isDir()) {
+ 			qCDebug(logQmlScanner) << "Ignoring non-directory import" << ipath << "from" << path;
+ 			continue;
+ 		}
+ 
+-		if (import.endsWith(".js")) {
+-			this->scannedFiles.push_back(cpath);
+-			QByteArray jsData;
+-			this->readAndHashFile(cpath, jsData);
+-		} else this->scanDir(cpath);
++		this->scanDir(cpath);
+ 	}
+ 
+ 	return true;
