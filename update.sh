@@ -18,8 +18,8 @@ if [[ $old == "$new" && ${FORCE:-0} != 1 ]]; then echo "already on $new"; exit 1
 git clone -q "$UPSTREAM" "$WORK"
 cd "$WORK"
 git checkout -q -B source "$new"
-git config user.name "$(git -C "$here" config user.name || echo quickshell-patched)"
-git config user.email "$(git -C "$here" config user.email || echo quickshell-patched@users.noreply.github.com)"
+git config user.name "$(git -C "$here" config user.name || echo quickshell-nocta)"
+git config user.email "$(git -C "$here" config user.email || echo quickshell-nocta@users.noreply.github.com)"
 
 mapfile -t patches < <(sed -n 's/^_patches=(\(.*\))/\1/p' "$here/PKGBUILD" | tr ' ' '\n')
 keep=() gone=()
@@ -36,7 +36,7 @@ for p in "${patches[@]}"; do
         gone+=("$p")
         continue
     fi
-    git format-patch -1 --full-index --stdout HEAD >"$out/$p"
+    git format-patch -1 --full-index --zero-commit --no-signature --stdout HEAD >"$out/$p"
     keep+=("$p")
 done
 
@@ -44,6 +44,8 @@ cd "$here"
 for p in "${keep[@]}"; do mv "$out/$p" "$p"; done
 for p in "${gone[@]}"; do rm -f "$p"; done
 rel=$(sed -n 's/^pkgrel=//p' PKGBUILD)
-sed -i -e "s/^_commit=.*/_commit='$new'/" -e "s/^pkgrel=.*/pkgrel=$((rel + 1))/" \
+# FORCE on the same commit only re-checks: no new version, or everyone would rebuild for nothing
+[[ $old == "$new" ]] || rel=$((rel + 1))
+sed -i -e "s/^_commit=.*/_commit='$new'/" -e "s/^pkgrel=.*/pkgrel=$rel/" \
     -e "s/^_patches=.*/_patches=(${keep[*]})/" PKGBUILD
 echo "moved ${old:0:9} -> ${new:0:9}"

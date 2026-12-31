@@ -4,6 +4,6 @@ After=graphical-session.target
 
 [Service]
 Type=oneshot
-ExecStart=%h/quickshell-patched/local-update.sh
+ExecStart=%h/quickshell-nocta/local-update.sh
 TimeoutStartSec=infinity
 IOSchedulingClass=idle

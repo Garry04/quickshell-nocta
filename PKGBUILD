@@ -79,8 +79,8 @@ build() {
   cmake -GNinja -B build \
     -DCMAKE_BUILD_TYPE="RelWithDebInfo" \
     -DCMAKE_INSTALL_PREFIX=/usr \
-    -DDISTRIBUTOR="Garry04/quickshell-patched" \
-    -DCRASHREPORT_URL="https://github.com/Garry04/quickshell-patched/issues" \
+    -DDISTRIBUTOR="Garry04/quickshell-nocta" \
+    -DCRASHREPORT_URL="https://github.com/Garry04/quickshell-nocta/issues" \
     -DDISTRIBUTOR_DEBUGINFO_AVAILABLE=NO \
     -DINSTALL_QML_PREFIX=lib/qt6/qml
 

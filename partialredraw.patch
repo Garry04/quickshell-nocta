@@ -1,4 +1,4 @@
-From b6742f62e84c54a1520a25cbca8f2ca20674a867 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Garry04 <54540935+Garry04@users.noreply.github.com>
 Date: Thu, 31 Dec 2026 15:28:55 +0100
 Subject: [PATCH] wayland: render control with partial damage, 120 fps cap
@@ -2402,6 +2402,3 @@ index 0000000000000000000000000000000000000000..30ce595f630f64604c25f73db97dad8c
 +};
 +
 +} // namespace qs::window
--- 
-2.98.0
-

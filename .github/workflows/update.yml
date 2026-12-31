@@ -63,6 +63,7 @@ jobs:
           echo "Everything passed, but pushing failed." > /tmp/why
           new=$(sed -n "s/^_commit='\(.*\)'/\1/p" PKGBUILD)
           git add -A
+          if git diff --cached --quiet; then echo "forced run, nothing changed"; exit 0; fi
           git commit -m "Update to upstream ${new:0:9}"
           git push
           cd /tmp/source

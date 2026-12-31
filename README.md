@@ -1,4 +1,4 @@
-# quickshell-patched
+# quickshell-nocta
 
 [Quickshell](https://quickshell.org) with a few patches, moved to every new upstream commit automatically.
 
@@ -30,8 +30,8 @@ Rebuild after every Qt update, quickshell uses Qt's private API.
 2. `local-update.sh` pulls this repo, builds in the background and shows a notification with an install button. Turn it on with:
 
 ```sh
-systemctl --user link ~/quickshell-patched/quickshell-patched.service
-systemctl --user enable --now ~/quickshell-patched/quickshell-patched.timer
+systemctl --user link ~/quickshell-nocta/quickshell-nocta.service
+systemctl --user enable --now ~/quickshell-nocta/quickshell-nocta.timer
 ```
 
 Quickshell is LGPL-3.0, and so are these patches.

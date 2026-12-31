@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
 # Keeps this machine on the newest version of this repo. Run daily by
-# quickshell-patched.timer; also after a Qt update, because quickshell has to be
+# quickshell-nocta.timer; also after a Qt update, because quickshell has to be
 # rebuilt for each Qt version. Builds in the background, then asks before
 # installing (a notification; pacman needs your password). Never restarts the
 # bar without that click.
 #   local-update.sh          check, build if needed, ask
 #   local-update.sh check    only say what it would do
+#   local-update.sh install  build if needed and install without the notification
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
-state=${XDG_STATE_HOME:-$HOME/.local/state}/quickshell-patched
-build=${XDG_CACHE_HOME:-$HOME/.cache}/quickshell-patched
+state=${XDG_STATE_HOME:-$HOME/.local/state}/quickshell-nocta
+build=${XDG_CACHE_HOME:-$HOME/.cache}/quickshell-nocta
 name=illogical-impulse-quickshell-git
 mkdir -p "$state" "$build"
 exec 9>"$state/lock"; flock -n 9 || { echo "already running"; exit 0; }
@@ -41,7 +42,8 @@ if [[ ! -f $pkg || $(cat "$build/qt" 2>/dev/null) != "$qt" ]]; then
     rm -rf "$build/src" "$build/pkg"
 fi
 
-a=$(timeout 12h notify-send -a Quickshell -u normal -A install="Install and restart bar" \
+a=install
+[[ ${1:-} == install ]] || a=$(timeout 12h notify-send -a Quickshell -u normal -A install="Install and restart bar" \
     "Quickshell update ready" "$why. Built with your patches." || true)
 [[ $a == install ]] || { echo "not installed, will ask again next time"; exit 0; }
 pkexec pacman -U --noconfirm "$pkg"
