@@ -1,0 +1,2407 @@
+From b6742f62e84c54a1520a25cbca8f2ca20674a867 Mon Sep 17 00:00:00 2001
+From: Garry04 <54540935+Garry04@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 15:28:55 +0100
+Subject: [PATCH] wayland: render control with partial damage, 120 fps cap
+
+Render control and damage tracking are quickshell-mirror/quickshell#1448
+by bbedward. On top of that:
+
+- QS_ANIMATION_FPS_FILE names a file with the animation rate, applied live
+  and never above 120. Exact timer instead of Qt's whole milliseconds.
+- No window presents more often than that rate, with or without render
+  control.
+- QS_RENDER_CONTROL=1 turns render control on. Not passed on to children.
+- The frame's fence is attached to the dmabuf, so drivers without implicit
+  sync (NVIDIA) don't block the UI thread until the GPU is done.
+---
+ CMakeLists.txt                         |   7 +
+ src/launch/CMakeLists.txt              |   3 +-
+ src/launch/animfps.cpp                 |  93 ++++
+ src/launch/animfps.hpp                 |  10 +
+ src/launch/launch.cpp                  |  15 +
+ src/wayland/CMakeLists.txt             |  11 +-
+ src/wayland/background_effect/qml.cpp  |   2 +
+ src/wayland/buffer/dmabuf.cpp          |  79 +++-
+ src/wayland/buffer/dmabuf.hpp          |   6 +
+ src/wayland/buffer/manager.cpp         |  30 +-
+ src/wayland/buffer/manager.hpp         |   5 +
+ src/wayland/buffer/manager_p.hpp       |   1 +
+ src/wayland/hyprland/surface/qml.cpp   |   3 +
+ src/wayland/init.cpp                   |  11 +-
+ src/wayland/rendercontrol.cpp          | 598 ++++++++++++++++++++++++
+ src/wayland/rendercontrol.hpp          | 127 +++++
+ src/wayland/session_lock.cpp           |   3 +-
+ src/wayland/wlr_layershell/surface.cpp |   7 +-
+ src/window/CMakeLists.txt              |   2 +
+ src/window/damage.cpp                  | 614 +++++++++++++++++++++++++
+ src/window/damage.hpp                  |  49 ++
+ src/window/framelimiter.hpp            |  53 +++
+ src/window/proxywindow.cpp             |  45 +-
+ src/window/proxywindow.hpp             |  26 +-
+ src/window/rendercontrol.cpp           |  48 ++
+ src/window/rendercontrol.hpp           |  29 ++
+ 26 files changed, 1857 insertions(+), 20 deletions(-)
+ create mode 100644 src/launch/animfps.cpp
+ create mode 100644 src/launch/animfps.hpp
+ create mode 100644 src/wayland/rendercontrol.cpp
+ create mode 100644 src/wayland/rendercontrol.hpp
+ create mode 100644 src/window/damage.cpp
+ create mode 100644 src/window/damage.hpp
+ create mode 100644 src/window/framelimiter.hpp
+ create mode 100644 src/window/rendercontrol.cpp
+ create mode 100644 src/window/rendercontrol.hpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index ac8223762aa25efcc1f849c499b886e7616c5ba7..e77913a7707b7f697050f90ed532d92e9448e5f4 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -68,6 +68,7 @@ boption(SCREENCOPY "  Screencopy" ON REQUIRES WAYLAND)
+ boption(SCREENCOPY_ICC "    Image Copy Capture" ON REQUIRES WAYLAND)
+ boption(SCREENCOPY_WLR "    Wlroots Screencopy" ON REQUIRES WAYLAND)
+ boption(SCREENCOPY_HYPRLAND_TOPLEVEL "    Hyprland Toplevel Export" ON REQUIRES WAYLAND)
++boption(WAYLAND_RENDER_CONTROL "  Render Control" ON REQUIRES WAYLAND)
+ boption(X11 "X11" ON)
+ boption(I3 "I3/Sway" ON)
+ boption(I3_IPC "  I3/Sway IPC" ON REQUIRES I3)
+@@ -147,6 +148,12 @@ if (Qt6_VERSION VERSION_GREATER_EQUAL "6.9.0")
+ 	find_package(Qt6 REQUIRED COMPONENTS ${QT_PRIVDEPS})
+ endif()
+ 
++# Render control paces animations with QChronoTimer, which was added in Qt 6.8.
++if (WAYLAND_RENDER_CONTROL AND Qt6_VERSION VERSION_LESS "6.8.0")
++	message(STATUS "  Render Control: OFF (Requires Qt 6.8)")
++	set(WAYLAND_RENDER_CONTROL OFF)
++endif()
++
+ set(CMAKE_AUTOUIC OFF)
+ qt_standard_project_setup(REQUIRES 6.6)
+ set(QT_QML_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/qml_modules)
+diff --git a/src/launch/CMakeLists.txt b/src/launch/CMakeLists.txt
+index 4db11bf061b3ac152c2a0af666785a92ace20d6e..49c97585be3d4abde5a34afbc0c788d2754fb55a 100644
+--- a/src/launch/CMakeLists.txt
++++ b/src/launch/CMakeLists.txt
+@@ -4,11 +4,12 @@ qt_add_library(quickshell-launch STATIC
+ 	parsecommand.cpp
+ 	command.cpp
+ 	launch.cpp
++	animfps.cpp
+ 	main.cpp
+ )
+ 
+ target_link_libraries(quickshell-launch PRIVATE
+-	Qt::Quick Qt::Widgets CLI11::CLI11 quickshell-build
++	Qt::Quick Qt::CorePrivate Qt::Widgets CLI11::CLI11 quickshell-build
+ )
+ 
+ qs_add_pchset(launch
+diff --git a/src/launch/animfps.cpp b/src/launch/animfps.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..cc884d01af274b89a18e4644997e31c79f3f4f64
+--- /dev/null
++++ b/src/launch/animfps.cpp
+@@ -0,0 +1,93 @@
++// Animation frame-rate cap (local patch for ActivSpot).
++//
++// QS_ANIMATION_FPS_FILE names a file holding one number: how many times a
++// second Qt Quick animations advance. It's applied at start and again
++// whenever the file changes, so a settings slider works live. Never above
++// MAX_FPS, whatever the file says. Needs QSG_RENDER_LOOP=basic -- the
++// threaded loop installs its own animation driver (one step per vsync).
++//
++// The same number caps how often a render control window presents, which also
++// covers repaints that don't come from an animation (timers, canvases, input).
++#include "animfps.hpp"
++#include <chrono>
++
++#include <qabstractanimation.h>
++#include <qchronotimer.h>
++#include <qdir.h>
++#include <qfile.h>
++#include <qfileinfo.h>
++#include <qfilesystemwatcher.h>
++#include <qlogging.h>
++#include <qnamespace.h>
++#include <qobject.h>
++#include <qtenvironmentvariables.h>
++
++#include "../window/rendercontrol.hpp"
++
++namespace qs::launch {
++
++namespace {
++
++constexpr int MIN_FPS = 10;
++constexpr int MAX_FPS = 120;
++
++// Qt's own timer only takes whole milliseconds (120 fps -> 8 ms = 125/s).
++class FpsDriver: public QAnimationDriver {
++public:
++	explicit FpsDriver(QObject* parent): QAnimationDriver(parent), timer(this) {
++		this->timer.setTimerType(Qt::PreciseTimer);
++		QObject::connect(&this->timer, &QChronoTimer::timeout, this, &QAnimationDriver::advance);
++		QObject::connect(this, &QAnimationDriver::started, &this->timer, &QChronoTimer::start);
++		QObject::connect(this, &QAnimationDriver::stopped, &this->timer, &QChronoTimer::stop);
++	}
++
++	void setFps(int fps) { this->timer.setInterval(std::chrono::nanoseconds(1000000000LL / fps + 1)); }
++
++private:
++	QChronoTimer timer;
++};
++
++void applyAnimationFps(FpsDriver* driver, const QString& path) {
++	auto fps = MAX_FPS;
++	QFile file(path);
++	if (file.open(QIODevice::ReadOnly)) {
++		bool ok = false;
++		auto value = QString::fromUtf8(file.readAll()).trimmed().toInt(&ok);
++		// empty for a moment while it's being rewritten: keep the current rate
++		if (!ok || value <= 0) {
++			if (qs::window::WindowRenderControl::maxFps() != 0) return;
++		} else fps = qBound(MIN_FPS, value, MAX_FPS);
++	}
++
++	if (fps == qs::window::WindowRenderControl::maxFps()) return;
++	driver->setFps(fps);
++	qs::window::WindowRenderControl::setMaxFps(fps);
++	qInfo().noquote() << "Animation rate:" << fps << "fps";
++}
++
++} // namespace
++
++void setupAnimationFps(QObject* parent) {
++	auto path = qEnvironmentVariable("QS_ANIMATION_FPS_FILE");
++	if (path.isEmpty()) return;
++	path = QFileInfo(path).absoluteFilePath();
++	auto* driver = new FpsDriver(parent);
++	applyAnimationFps(driver, path);
++	driver->install();
++
++	// watch the folder too: writers that replace the file (temp + rename)
++	// drop it from the watcher
++	auto* watcher = new QFileSystemWatcher(parent);
++	auto dir = QFileInfo(path).absolutePath();
++	QDir().mkpath(dir);
++	watcher->addPath(dir);
++	if (QFile::exists(path)) watcher->addPath(path);
++	auto reload = [watcher, driver, path]() {
++		if (QFile::exists(path) && !watcher->files().contains(path)) watcher->addPath(path);
++		applyAnimationFps(driver, path);
++	};
++	QObject::connect(watcher, &QFileSystemWatcher::fileChanged, parent, reload);
++	QObject::connect(watcher, &QFileSystemWatcher::directoryChanged, parent, reload);
++}
++
++} // namespace qs::launch
+diff --git a/src/launch/animfps.hpp b/src/launch/animfps.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..3c54a222194e323c72d06c09f64a07f109e01a5a
+--- /dev/null
++++ b/src/launch/animfps.hpp
+@@ -0,0 +1,10 @@
++#pragma once
++
++class QObject;
++
++namespace qs::launch {
++
++// Reads QS_ANIMATION_FPS_FILE and keeps Qt's animation timer at that rate.
++void setupAnimationFps(QObject* parent);
++
++} // namespace qs::launch
+diff --git a/src/launch/launch.cpp b/src/launch/launch.cpp
+index 3044d463583b9a968f0bd4d4f0b89d29792aa61a..b6f9d56c8162f1053e40977a51cb43f5fbb32324 100644
+--- a/src/launch/launch.cpp
++++ b/src/launch/launch.cpp
+@@ -25,8 +25,10 @@
+ #include "../core/qmlglobal.hpp"
+ #include "../core/rootwrapper.hpp"
+ #include "../ipc/ipc.hpp"
++#include "../window/rendercontrol.hpp"
+ #include "build.hpp"
+ #include "launch_p.hpp"
++#include "animfps.hpp"
+ 
+ #if CRASH_HANDLER
+ #include "../crash/handler.hpp"
+@@ -73,6 +75,7 @@ int launch(const LaunchArgs& args, char** argv) {
+ 	struct {
+ 		bool useQApplication = false;
+ 		bool nativeTextRendering = false;
++		bool renderControl = false;
+ 		bool desktopSettingsAware = true;
+ 		bool useSystemStyle = false;
+ 		QString iconTheme = qEnvironmentVariable("QS_ICON_THEME");
+@@ -110,6 +113,7 @@ int launch(const LaunchArgs& args, char** argv) {
+ 				else pragmas.envOverrides.insert(var, val);
+ 			} else if (pragma == "UseQApplication") pragmas.useQApplication = true;
+ 			else if (pragma == "NativeTextRendering") pragmas.nativeTextRendering = true;
++			else if (pragma == "RenderControl") pragmas.renderControl = true;
+ 			else if (pragma == "IgnoreSystemSettings") pragmas.desktopSettingsAware = false;
+ 			else if (pragma == "RespectSystemStyle") pragmas.useSystemStyle = true;
+ 			else if (pragma == "DropExpensiveFonts") pragmas.dropExpensiveFonts = true;
+@@ -173,6 +177,13 @@ int launch(const LaunchArgs& args, char** argv) {
+ 	QsPaths::instance()->linkRunDir();
+ 	QsPaths::instance()->linkPathDir();
+ 
++	// ActivSpot: render control is also switchable from the environment. Dropped right away so
++	// that nothing this shell starts (the lock screen) gets it, nor a relaunch after a crash.
++	if (qEnvironmentVariableIsSet("QS_RENDER_CONTROL")) {
++		pragmas.renderControl = qEnvironmentVariableIntValue("QS_RENDER_CONTROL") == 1;
++		qunsetenv("QS_RENDER_CONTROL");
++	}
++
+ 	Common::INITIAL_ENVIRONMENT = QProcessEnvironment::systemEnvironment();
+ 
+ 	if (!pragmas.useSystemStyle) {
+@@ -292,6 +303,8 @@ int launch(const LaunchArgs& args, char** argv) {
+ 	LogManager::initThreadLogging();
+ 	LogManager::initFs();
+ 
++	setupAnimationFps(app);
++
+ 	if (args.debugPort != -1) {
+ 		QQmlDebuggingEnabler::enableDebugging(true);
+ 		auto wait = args.waitForDebug ? QQmlDebuggingEnabler::WaitForClient
+@@ -313,6 +326,8 @@ int launch(const LaunchArgs& args, char** argv) {
+ 		QQuickWindow::setTextRenderType(QQuickWindow::NativeTextRendering);
+ 	}
+ 
++	if (pragmas.renderControl) qs::window::WindowRenderControl::setEnabled(true);
++
+ 	qs::ipc::IpcServer::start();
+ 	QsPaths::instance()->createLock();
+ 
+diff --git a/src/wayland/CMakeLists.txt b/src/wayland/CMakeLists.txt
+index cc19b147945375af26a951b0b6aead24393fcdcd..6bb606fcb6b31a6cff40fc63b5a1f93959fb33f8 100644
+--- a/src/wayland/CMakeLists.txt
++++ b/src/wayland/CMakeLists.txt
+@@ -119,12 +119,21 @@ if (WAYLAND_TOPLEVEL_MANAGEMENT)
+ 	list(APPEND WAYLAND_MODULES Quickshell.Wayland._ToplevelManagement)
+ endif()
+ 
+-if (SCREENCOPY)
++if (SCREENCOPY OR WAYLAND_RENDER_CONTROL)
+ 	add_subdirectory(buffer)
++endif()
++
++if (SCREENCOPY)
+ 	add_subdirectory(screencopy)
+ 	list(APPEND WAYLAND_MODULES Quickshell.Wayland._Screencopy)
+ endif()
+ 
++if (WAYLAND_RENDER_CONTROL)
++	target_sources(quickshell-wayland PRIVATE rendercontrol.cpp)
++	target_link_libraries(quickshell-wayland PRIVATE quickshell-wayland-buffer Qt::QuickPrivate)
++	target_compile_definitions(quickshell-wayland-init PRIVATE QS_WAYLAND_RENDER_CONTROL)
++endif()
++
+ 
+ if (HYPRLAND)
+ 	add_subdirectory(hyprland)
+diff --git a/src/wayland/background_effect/qml.cpp b/src/wayland/background_effect/qml.cpp
+index b54a8470222dcb1bc4814f3554ac03c8ba5bb434..1376567796d8515856c2686117d6e7a5297b7485 100644
+--- a/src/wayland/background_effect/qml.cpp
++++ b/src/wayland/background_effect/qml.cpp
+@@ -116,6 +116,8 @@ void BackgroundEffect::onWindowPolished() {
+ 
+ 	this->surface->setBlurRegion(region);
+ 	this->pendingBlurRegion = false;
++
++	if (auto* window = qobject_cast<QsQuickWindowBase*>(this->mWindow)) window->requestCommit();
+ }
+ 
+ bool BackgroundEffect::eventFilter(QObject* object, QEvent* event) {
+diff --git a/src/wayland/buffer/dmabuf.cpp b/src/wayland/buffer/dmabuf.cpp
+index ada287412df37f8c23556723f266c86189660da2..0edc2db17bd4296144d9894bed9af44d08fcb2c9 100644
+--- a/src/wayland/buffer/dmabuf.cpp
++++ b/src/wayland/buffer/dmabuf.cpp
+@@ -15,8 +15,11 @@
+ #include <fcntl.h>
+ #include <gbm.h>
+ #include <libdrm/drm_fourcc.h>
++#include <linux/dma-buf.h>
+ #include <private/qquickwindow_p.h>
+ #include <private/qrhivulkan_p.h>
++#include <private/qwaylandclientbufferintegration_p.h>
++#include <private/qwaylandintegration_p.h>
+ #include <qcontainerfwd.h>
+ #include <qdebug.h>
+ #include <qdir.h>
+@@ -35,7 +38,9 @@
+ #include <qvulkaninstance.h>
+ #include <qwayland-linux-dmabuf-v1.h>
+ #include <qwaylandclientextension.h>
++#include <sys/ioctl.h>
+ #include <sys/mman.h>
++#include <sys/poll.h>
+ #include <sys/stat.h>
+ #include <sys/sysmacros.h>
+ #include <sys/types.h>
+@@ -342,8 +347,27 @@ bool LinuxDmabufManager::initRenderFormatsGl(QQuickWindow* window) {
+ 		return false;
+ 	}
+ 
+-	auto* display = qEglContext->display();
++	return this->initRenderFormatsEgl(qEglContext->display());
++}
++
++bool LinuxDmabufManager::initRenderFormatsFromPlatformDisplay() {
++	auto* integration = QtWaylandClient::QWaylandIntegration::instance()->clientBufferIntegration();
++	if (!integration) {
++		qCCritical(logDmabuf) << "Failed to query render formats: No client buffer integration.";
++		return false;
++	}
++
++	auto* display =
++	    integration->nativeResource(QtWaylandClient::QWaylandClientBufferIntegration::EglDisplay);
++	if (!display) {
++		qCCritical(logDmabuf) << "Failed to query render formats: No EGL display.";
++		return false;
++	}
++
++	return this->initRenderFormatsEgl(static_cast<EGLDisplay>(display));
++}
+ 
++bool LinuxDmabufManager::initRenderFormatsEgl(EGLDisplay display) {
+ 	static auto* eglQueryDisplayAttribEXT =
+ 	    eglProc<PFNEGLQUERYDISPLAYATTRIBEXTPROC>("eglQueryDisplayAttribEXT");
+ 	static auto* eglQueryDeviceStringEXT =
+@@ -884,6 +908,59 @@ WlBufferQSGTexture* WlDmaBuffer::createQsgTexture(QQuickWindow* window) const {
+ 	return this->createQsgTextureGl(window);
+ }
+ 
++bool WlDmaBuffer::attachFence(void* display) const {
++	static auto* dupFence = reinterpret_cast<PFNEGLDUPNATIVEFENCEFDANDROIDPROC>(
++	    eglGetProcAddress("eglDupNativeFenceFDANDROID")
++	);
++
++	if (!dupFence || this->planeCount == 0) return false;
++
++	auto* fence = eglCreateSync(display, EGL_SYNC_NATIVE_FENCE_ANDROID, nullptr);
++	if (fence == EGL_NO_SYNC) return false;
++	// The fence only gets a file descriptor once it's submitted.
++	glFlush();
++	auto fd = dupFence(display, fence);
++	eglDestroySync(display, fence);
++	if (fd < 0) return false;
++
++	auto attached = true;
++	for (auto i = 0; i < this->planeCount; i++) {
++		auto import = dma_buf_import_sync_file {.flags = DMA_BUF_SYNC_WRITE, .fd = fd};
++		attached &= ioctl(this->planes[i].fd, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, &import) == 0; // NOLINT
++	}
++
++	close(fd);
++	return attached;
++}
++
++void WlDmaBuffer::finish() const {
++	// A driver with implicit sync keeps a write fence on the dmabuf until the GPU is done,
++	// which the compositor waits for; see dma_buf_poll().
++	if (this->planeCount != 0) {
++		const auto& plane = this->planes[0]; // NOLINT
++		auto fenced = pollfd {.fd = plane.fd, .events = POLLIN, .revents = 0};
++		if (poll(&fenced, 1, 0) == 0) return;
++	}
++
++	auto* display = eglGetCurrentDisplay();
++
++	// ActivSpot: a driver without implicit sync (NVIDIA) would block the UI thread here until the
++	// GPU is done, for as long as a game or a render keeps it busy. Attach the fence to the dmabuf
++	// instead, the compositor then waits for it as it does with other drivers.
++	if (this->attachFence(display)) return;
++
++	auto* fence = eglCreateSync(display, EGL_SYNC_FENCE, nullptr);
++
++	if (fence == EGL_NO_SYNC) {
++		glFinish();
++		return;
++	}
++
++	auto status = eglClientWaitSync(display, fence, EGL_SYNC_FLUSH_COMMANDS_BIT, EGL_FOREVER);
++	eglDestroySync(display, fence);
++	if (status != EGL_CONDITION_SATISFIED) glFinish();
++}
++
+ WlBufferQSGTexture* WlDmaBuffer::createQsgTextureGl(QQuickWindow* window) const {
+ 	static auto* glEGLImageTargetTexture2DOES = []() {
+ 		auto* fn = reinterpret_cast<PFNGLEGLIMAGETARGETTEXTURE2DOESPROC>(
+diff --git a/src/wayland/buffer/dmabuf.hpp b/src/wayland/buffer/dmabuf.hpp
+index 9c14b84123bac98f31ac1f6396b8de9559fbdd67..969626213d1370b985566756b2e7c1cd02ff681d 100644
+--- a/src/wayland/buffer/dmabuf.hpp
++++ b/src/wayland/buffer/dmabuf.hpp
+@@ -151,6 +151,7 @@ public:
+ 
+ 	[[nodiscard]] bool isCompatible(const WlBufferRequest& request) const override;
+ 	[[nodiscard]] WlBufferQSGTexture* createQsgTexture(QQuickWindow* window) const override;
++	void finish() const override;
+ 
+ private:
+ 	WlDmaBuffer() noexcept = default;
+@@ -175,6 +176,9 @@ private:
+ 	friend class LinuxDmabufManager;
+ 	friend QDebug& operator<<(QDebug& debug, const WlDmaBuffer* buffer);
+ 
++	// Hands the GL commands submitted so far to the compositor as the dmabuf's write fence.
++	[[nodiscard]] bool attachFence(void* display) const;
++
+ 	[[nodiscard]] WlBufferQSGTexture* createQsgTextureGl(QQuickWindow* window) const;
+ 	[[nodiscard]] WlBufferQSGTexture* createQsgTextureVulkan(QQuickWindow* window) const;
+ };
+@@ -237,9 +241,11 @@ public:
+ 	);
+ 
+ 	bool initRenderFormats(QQuickWindow* window);
++	bool initRenderFormatsFromPlatformDisplay();
+ 
+ private:
+ 	bool initRenderFormatsGl(QQuickWindow* window);
++	bool initRenderFormatsEgl(EGLDisplay display);
+ 	bool initRenderFormatsVk(QQuickWindow* window);
+ 
+ 	void feedbackDone();
+diff --git a/src/wayland/buffer/manager.cpp b/src/wayland/buffer/manager.cpp
+index 93290aba3fa5d5a3734e26d0acb2e1c218541fdf..d6c29da655308073a1f1bb22afc35e9cfaa86401 100644
+--- a/src/wayland/buffer/manager.cpp
++++ b/src/wayland/buffer/manager.cpp
+@@ -9,6 +9,7 @@
+ #include <qmatrix4x4.h>
+ #include <qnamespace.h>
+ #include <qquickwindow.h>
++#include <qsgrendererinterface.h>
+ #include <qtenvironmentvariables.h>
+ #include <qtmetamacros.h>
+ #include <qvectornd.h>
+@@ -75,17 +76,16 @@ void WlBufferManager::initWindow(QQuickWindow* window) {
+ 	}
+ 
+ 	qCDebug(logBuffer) << "Initializing render formats";
+-	auto success = this->p->dmabuf.initRenderFormats(window);
++	this->p->renderFormatsDone(this->p->dmabuf.initRenderFormats(window));
++}
+ 
+-	if (!success) {
+-		qCWarning(
+-		    logBuffer
+-		) << "Render format initialization failed. All buffers will fall back to SHM.";
+-		this->p->mRenderFormatsFailed = true;
+-	}
++bool WlBufferManager::initWithoutWindow() {
++	if (this->p->mRenderFormatsReady) return !this->p->mRenderFormatsFailed;
++	if (QQuickWindow::graphicsApi() != QSGRendererInterface::OpenGL) return true;
+ 
+-	this->p->mRenderFormatsReady = true;
+-	if (this->p->mDmabufFormatsReady) emit this->ready();
++	qCDebug(logBuffer) << "Initializing render formats from the platform display";
++	this->p->renderFormatsDone(this->p->dmabuf.initRenderFormatsFromPlatformDisplay());
++	return !this->p->mRenderFormatsFailed;
+ }
+ 
+ bool WlBufferManager::isReady() const {
+@@ -137,6 +137,18 @@ WlBufferManagerPrivate::WlBufferManagerPrivate(WlBufferManager* manager)
+     : manager(manager)
+     , dmabuf(this) {}
+ 
++void WlBufferManagerPrivate::renderFormatsDone(bool success) {
++	if (!success) {
++		qCWarning(
++		    logBuffer
++		) << "Render format initialization failed. All buffers will fall back to SHM.";
++		this->mRenderFormatsFailed = true;
++	}
++
++	this->mRenderFormatsReady = true;
++	if (this->mDmabufFormatsReady) emit this->manager->ready();
++}
++
+ void WlBufferManagerPrivate::dmabufReady() {
+ 	this->mDmabufFormatsReady = true;
+ 	if (this->mRenderFormatsReady) emit this->manager->ready();
+diff --git a/src/wayland/buffer/manager.hpp b/src/wayland/buffer/manager.hpp
+index 41f726ab431984e5190f7df1b6c6435af18f74e7..86b62153553f1338eaa183b949d34167256cef75 100644
+--- a/src/wayland/buffer/manager.hpp
++++ b/src/wayland/buffer/manager.hpp
+@@ -87,6 +87,9 @@ public:
+ 
+ 	// Must be called from render thread.
+ 	[[nodiscard]] virtual WlBufferQSGTexture* createQsgTexture(QQuickWindow* window) const = 0;
++	// Blocks until the GPU has drawn what was rendered into the buffer, unless the compositor
++	// can wait for it. Must be called from render thread with the rendering context current.
++	virtual void finish() const {}
+ 
+ 	WlBufferTransform transform;
+ 
+@@ -127,6 +130,8 @@ public:
+ 	static WlBufferManager* instance();
+ 
+ 	void initWindow(QQuickWindow* window);
++	// True when render formats work, or cannot be known before a window exists.
++	[[nodiscard]] bool initWithoutWindow();
+ 	[[nodiscard]] bool isReady() const;
+ 	[[nodiscard]] WlBuffer* createBuffer(const WlBufferRequest& request);
+ 
+diff --git a/src/wayland/buffer/manager_p.hpp b/src/wayland/buffer/manager_p.hpp
+index 84e81a229b6b454e5335ddc96a277213db22a97e..43fa5c07d4353c86310451e808f74d5f57776ad2 100644
+--- a/src/wayland/buffer/manager_p.hpp
++++ b/src/wayland/buffer/manager_p.hpp
+@@ -10,6 +10,7 @@ public:
+ 	explicit WlBufferManagerPrivate(WlBufferManager* manager);
+ 
+ 	void dmabufReady();
++	void renderFormatsDone(bool success);
+ 
+ 	WlBufferManager* manager;
+ 	dmabuf::LinuxDmabufManager dmabuf;
+diff --git a/src/wayland/hyprland/surface/qml.cpp b/src/wayland/hyprland/surface/qml.cpp
+index 45758425a4fa18d18c389b84085615a6135fbc3c..83ec8103c9c17d0e952e8c342b62daf681464952 100644
+--- a/src/wayland/hyprland/surface/qml.cpp
++++ b/src/wayland/hyprland/surface/qml.cpp
+@@ -109,6 +109,7 @@ void HyprlandWindow::updateVisibleMask() {
+ 
+ void HyprlandWindow::onWindowPolished() {
+ 	if (!this->surface) return;
++	if (!this->pendingPolish.opacity && !this->pendingPolish.visibleMask) return;
+ 
+ 	if (this->pendingPolish.opacity) {
+ 		this->surface->setOpacity(this->mOpacity);
+@@ -134,6 +135,8 @@ void HyprlandWindow::onWindowPolished() {
+ 		this->surface->setVisibleRegion(mask);
+ 		this->pendingPolish.visibleMask = false;
+ 	}
++
++	if (auto* window = qobject_cast<QsQuickWindowBase*>(this->mWindow)) window->requestCommit();
+ }
+ 
+ void HyprlandWindow::onWindowConnected() {
+diff --git a/src/wayland/init.cpp b/src/wayland/init.cpp
+index 579e42ae3a1809b5d061f5aa454b101340acb5a8..2cef30839634ba731e3a8ff831f9bb9e1cfcd1a1 100644
+--- a/src/wayland/init.cpp
++++ b/src/wayland/init.cpp
+@@ -14,6 +14,10 @@ void installWlProxySafeDeref(); // NOLINT(misc-use-internal-linkage)
+ void installPlatformMenuHook(); // NOLINT(misc-use-internal-linkage)
+ void installPopupPositioner();  // NOLINT(misc-use-internal-linkage)
+ 
++#ifdef QS_WAYLAND_RENDER_CONTROL
++void installRenderControl(); // NOLINT(misc-use-internal-linkage)
++#endif
++
+ namespace {
+ 
+ class WaylandPlugin: public QsEnginePlugin {
+@@ -33,7 +37,12 @@ class WaylandPlugin: public QsEnginePlugin {
+ 		return isWayland;
+ 	}
+ 
+-	void preinit() override { installWlProxySafeDeref(); }
++	void preinit() override {
++		installWlProxySafeDeref();
++#ifdef QS_WAYLAND_RENDER_CONTROL
++		installRenderControl();
++#endif
++	}
+ 
+ 	void init() override {
+ 		installPlatformMenuHook();
+diff --git a/src/wayland/rendercontrol.cpp b/src/wayland/rendercontrol.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..fc79fc76a1ae67dc721242cffec8fa76b9a83b07
+--- /dev/null
++++ b/src/wayland/rendercontrol.cpp
+@@ -0,0 +1,598 @@
++#include "rendercontrol.hpp"
++#include <algorithm>
++#include <chrono>
++#include <memory>
++#include <optional>
++#include <utility>
++
++#include <libdrm/drm_fourcc.h>
++#include <private/qquickwindow_p.h>
++#include <private/qsgcontext_p.h>
++#include <private/qsgrenderloop_p.h>
++#include <private/qwaylandabstractdecoration_p.h>
++#include <private/qwaylandbuffer_p.h>
++#include <private/qwaylandwindow_p.h>
++#include <qabstractanimation.h>
++#include <qchronotimer.h>
++#include <qcoreevent.h>
++#include <qguiapplication.h>
++#include <qimage.h>
++#include <qlogging.h>
++#include <qloggingcategory.h>
++#include <qmargins.h>
++#include <qnamespace.h>
++#include <qobject.h>
++#include <qoffscreensurface.h> // NOLINT(misc-include-cleaner)
++#include <qpa/qplatformwindow.h>
++#include <qpoint.h>
++#include <qquickgraphicsdevice.h>
++#include <qquickrendertarget.h>
++#include <qquickwindow.h>
++#include <qrect.h>
++#include <qregion.h>
++#include <qscreen.h>
++#include <qsize.h>
++#include <qstring.h>
++#include <qsurfaceformat.h>
++#include <qtclasshelpermacros.h>
++#include <qtenvironmentvariables.h>
++#include <qtmetamacros.h>
++#include <qtypes.h>
++#include <rhi/qrhi.h>
++#include <rhi/qrhi_platform.h>
++#include <wayland-client-protocol.h>
++
++#include "../core/logcat.hpp"
++#include "../window/damage.hpp"
++#include "../window/proxywindow.hpp"
++#include "../window/rendercontrol.hpp"
++#include "buffer/manager.hpp"
++
++namespace qs::wayland::render {
++
++namespace {
++
++QS_LOGGING_CATEGORY(logRenderControl, "quickshell.wayland.rendercontrol", QtWarningMsg);
++
++constexpr qsizetype MAX_BUFFERS = 3;
++
++// Keep the context offscreen; leave the window out of the init params.
++std::shared_ptr<QRhi> sharedRhi(const QSurfaceFormat& format) {
++	static std::weak_ptr<QRhi> shared;
++	if (auto rhi = shared.lock()) return rhi;
++
++	auto* surface = QRhiGles2InitParams::newFallbackSurface(format);
++	QRhiGles2InitParams params;
++	params.format = format;
++	params.fallbackSurface = surface;
++
++	auto* rhi = QRhi::create(QRhi::OpenGLES2, &params);
++	if (!rhi) {
++		delete surface;
++		return nullptr;
++	}
++
++	auto result = std::shared_ptr<QRhi>(rhi, [surface](QRhi* rhi) {
++		delete rhi;
++		delete surface;
++	});
++
++	shared = result;
++	return result;
++}
++
++class AnimationTimer: public QChronoTimer {
++public:
++	explicit AnimationTimer(QAnimationDriver* driver): QChronoTimer(driver) {
++		this->setTimerType(Qt::PreciseTimer);
++		QObject::connect(this, &QChronoTimer::timeout, driver, &QAnimationDriver::advance);
++		QObject::connect(this, &QChronoTimer::timeout, this, [this]() {
++			if (this->fpsCap != qs::window::WindowRenderControl::maxFps()) this->updateInterval();
++		});
++
++		auto* app = static_cast<QGuiApplication*>(QGuiApplication::instance()); // NOLINT
++		QObject::connect(app, &QGuiApplication::screenAdded, this, &AnimationTimer::onScreenAdded);
++		QObject::connect(app, &QGuiApplication::screenRemoved, this, &AnimationTimer::updateInterval);
++		for (auto* screen: QGuiApplication::screens()) this->onScreenAdded(screen);
++	}
++
++private:
++	void onScreenAdded(QScreen* screen) {
++		QObject::connect(screen, &QScreen::refreshRateChanged, this, &AnimationTimer::updateInterval);
++		this->updateInterval();
++	}
++
++	// The driver advances by wall time, so slower screens skip ticks instead of lagging.
++	void updateInterval() {
++		auto refreshRate = 60.0;
++		for (auto* screen: QGuiApplication::screens()) {
++			refreshRate = std::max(refreshRate, screen->refreshRate());
++		}
++
++		this->fpsCap = qs::window::WindowRenderControl::maxFps();
++		if (this->fpsCap > 0) refreshRate = std::min(refreshRate, static_cast<double>(this->fpsCap));
++
++		auto interval = std::chrono::duration<double>(1 / refreshRate);
++		this->setInterval(std::chrono::round<std::chrono::nanoseconds>(interval));
++	}
++
++	int fpsCap = 0;
++};
++
++// Drive animations without Qt-owned windows; see QSGThreadedRenderLoop::polishAndSync().
++void driveAnimations() {
++	static auto installed = false;
++	if (installed) return;
++	installed = true;
++
++	auto* loop = QSGRenderLoop::instance();
++	auto* driver = loop->animationDriver();
++	if (!driver || loop->sceneGraphContext()->isVSyncDependent(driver)) return;
++
++	auto* timer = new AnimationTimer(driver);
++	QObject::connect(driver, &QAnimationDriver::started, timer, &QChronoTimer::start);
++	QObject::connect(driver, &QAnimationDriver::stopped, timer, &QChronoTimer::stop);
++	if (driver->isRunning()) timer->start();
++}
++
++// Borrow the wl_buffer for one commit; SurfaceBufferPool owns it and handles releases.
++class WlBufferRef: public QtWaylandClient::QWaylandBuffer {
++public:
++	WlBufferRef(wl_buffer* buffer, QSize size): mSize(size) { this->mBuffer = buffer; }
++	~WlBufferRef() override { this->mBuffer = nullptr; }
++	Q_DISABLE_COPY_MOVE(WlBufferRef);
++
++	[[nodiscard]] QSize size() const override { return this->mSize; }
++
++private:
++	QSize mSize;
++};
++
++// Scale window damage to the surface coordinates QWaylandWindow::commit() takes; the two
++// differ under QT_SCALE_FACTOR.
++QRegion surfaceRegion(const QRegion& region, qreal scale, QSize surfaceSize) {
++	QRegion scaled;
++	for (const auto& rect: region) {
++		auto surfaceRect = QRectF(rect.topLeft().toPointF() * scale, rect.size().toSizeF() * scale);
++		scaled += surfaceRect.toAlignedRect();
++	}
++
++	return scaled & QRect(QPoint(), surfaceSize);
++}
++
++qs::window::WindowRenderControl* createRenderControl() {
++	if (qEnvironmentVariableIsSet("QS_DISABLE_DMABUF")) {
++		qCInfo(logRenderControl) << "Render control is unavailable with QS_DISABLE_DMABUF.";
++		return nullptr;
++	}
++
++	// Frames are only drawn into dmabufs; without them the window stays on Qt's render loop.
++	if (!buffer::WlBufferManager::instance()->initWithoutWindow()) {
++		qCInfo(logRenderControl) << "Render control is unavailable without dmabuf render formats.";
++		return nullptr;
++	}
++
++	return new WaylandRenderControl();
++}
++
++} // namespace
++
++SurfaceBuffer::~SurfaceBuffer() = default;
++
++const wl_buffer_listener SurfaceBufferPool::LISTENER = {.release = &SurfaceBufferPool::onRelease};
++
++void SurfaceBufferPool::onRelease(void* data, wl_buffer* /*buffer*/) {
++	auto* buffer = static_cast<SurfaceBuffer*>(data);
++	buffer->busy = false;
++	buffer->pool->control->onBufferReleased();
++}
++
++SurfaceBuffer* SurfaceBufferPool::acquire(QQuickWindow* window, QRhi* rhi, QSize size, bool alpha) {
++	auto matches = [&](const std::unique_ptr<SurfaceBuffer>& buffer) {
++		return buffer->size == size && buffer->alpha == alpha;
++	};
++
++	// Keep old buffers until onRelease() clears busy.
++	std::erase_if(this->buffers, [&](const auto& buffer) {
++		return !matches(buffer) && !buffer->busy;
++	});
++
++	for (const auto& buffer: this->buffers) {
++		if (!matches(buffer) || buffer->busy) continue;
++		this->current = buffer.get();
++		return this->current;
++	}
++
++	this->current = this->create(window, rhi, size, alpha);
++	return this->current;
++}
++
++void SurfaceBufferPool::clear() {
++	this->current = nullptr;
++	this->buffers.clear();
++	this->depthStencil.reset();
++}
++
++bool SurfaceBufferPool::trim() {
++	auto idle = [this](const auto& buffer) { return buffer.get() != this->current && !buffer->busy; };
++	auto dropped = std::erase_if(this->buffers, idle) != 0;
++	if (this->buffers.empty()) this->depthStencil.reset();
++	return dropped;
++}
++
++bool SurfaceBufferPool::available(QSize size, bool alpha) const {
++	auto used = 0;
++	for (const auto& buffer: this->buffers) {
++		if (buffer->size != size || buffer->alpha != alpha) continue;
++		if (!buffer->busy) return true;
++		used++;
++	}
++
++	return used < MAX_BUFFERS;
++}
++
++SurfaceBuffer* SurfaceBufferPool::create(QQuickWindow* window, QRhi* rhi, QSize size, bool alpha) {
++	buffer::WlBufferRequest request;
++	request.width = size.width();
++	request.height = size.height();
++	request.dmabuf.formats.push(
++	    buffer::WlBufferRequest::DmaFormat(alpha ? DRM_FORMAT_ARGB8888 : DRM_FORMAT_XRGB8888)
++	);
++
++	auto result = std::make_unique<SurfaceBuffer>();
++	result->pool = this;
++	result->size = size;
++	result->alpha = alpha;
++	result->buffer.reset(buffer::WlBufferManager::instance()->createBuffer(request));
++	if (!result->buffer) return nullptr;
++	wl_buffer_add_listener(result->buffer->buffer(), &LISTENER, result.get());
++
++	result->import.reset(result->buffer->createQsgTexture(window));
++	if (!result->import) return nullptr;
++
++	auto native = result->import->texture()->rhiTexture()->nativeTexture();
++	result->texture.reset(rhi->newTexture(QRhiTexture::RGBA8, size, 1, QRhiTexture::RenderTarget));
++	if (!result->texture->createFrom({.object = native.object, .layout = 0})) return nullptr;
++
++	if (!this->depthStencil || this->depthStencil->pixelSize() != size) {
++		this->depthStencil.reset(rhi->newRenderBuffer(QRhiRenderBuffer::DepthStencil, size));
++		if (!this->depthStencil->create()) {
++			this->depthStencil.reset();
++			return nullptr;
++		}
++	}
++
++	result->depthStencil = this->depthStencil;
++
++	auto description = QRhiTextureRenderTargetDescription(QRhiColorAttachment(result->texture.get()));
++	description.setDepthStencilBuffer(result->depthStencil.get());
++	result->renderTarget.reset(rhi->newTextureRenderTarget(description));
++	result->renderPass.reset(result->renderTarget->newCompatibleRenderPassDescriptor());
++	result->renderTarget->setRenderPassDescriptor(result->renderPass.get());
++	if (!result->renderTarget->create()) return nullptr;
++
++	return this->buffers.emplace_back(std::move(result)).get();
++}
++
++WaylandRenderControl::WaylandRenderControl(): pool(this) {
++	this->trimTimer.setSingleShot(true);
++	this->trimTimer.setInterval(std::chrono::seconds(1));
++
++	// clang-format off
++	QObject::connect(this, &QQuickRenderControl::renderRequested, this, &WaylandRenderControl::onRenderRequested);
++	QObject::connect(this, &QQuickRenderControl::sceneChanged, this, &WaylandRenderControl::scheduleFrame);
++	QObject::connect(&this->limiter.timer, &QChronoTimer::timeout, this, &WaylandRenderControl::scheduleFrame);
++	QObject::connect(&this->trimTimer, &QTimer::timeout, this, &WaylandRenderControl::trimBuffers);
++	// clang-format on
++}
++
++WaylandRenderControl::~WaylandRenderControl() {
++	if (!this->rhi) return;
++
++	// Keep the context current through texture and scene graph cleanup.
++	this->rhi->makeThreadLocalNativeContextCurrent();
++	this->pool.clear();
++	this->decoration.reset();
++	// Invalidate before releasing rhi; QQuickRenderControl::~QQuickRenderControl() is too late.
++	this->invalidate();
++}
++
++void WaylandRenderControl::requestCommit() {
++	this->commitRequested = true;
++	this->scheduleFrame();
++}
++
++// renderFrame() syncs polish changes in the current frame.
++void WaylandRenderControl::scheduleFrame() {
++	if (!this->polishing) this->window()->requestUpdate();
++}
++
++// Explicit repaint requests bypass the damage check in renderFrame().
++void WaylandRenderControl::onRenderRequested() {
++	this->repaintRequested = true;
++	this->scheduleFrame();
++}
++
++void WaylandRenderControl::onBufferReleased() {
++	this->trimTimer.start();
++	if (std::exchange(this->bufferAwaited, false)) this->scheduleFrame();
++}
++
++void WaylandRenderControl::trimBuffers() {
++	// Hidden before the first frame.
++	if (!this->rhi) return;
++	// WlDmaBufferQSGTexture's destructor needs the current context.
++	if (!this->rhi->makeThreadLocalNativeContextCurrent()) return;
++	if (!this->pool.trim()) return;
++
++	// QRhiGles2 frees released GL objects in beginOffscreenFrame(), see executeDeferredReleases().
++	QRhiCommandBuffer* commands = nullptr;
++	if (this->rhi->beginOffscreenFrame(&commands) != QRhi::FrameOpSuccess) return;
++	this->rhi->endOffscreenFrame();
++}
++
++bool WaylandRenderControl::eventFilter(QObject* watched, QEvent* event) {
++	if (watched != this->window()) return false;
++
++	switch (event->type()) {
++	case QEvent::UpdateRequest: this->renderFrame(); break;
++	case QEvent::Expose:
++		if (!this->window()->isExposed()) {
++			this->presented = false;
++			// The compositor releases the attached buffer after the unmap; trim it with the rest.
++			this->pool.forget();
++			this->trimTimer.start();
++			break;
++		}
++		// Commit surface state even if renderFrame() finds no damage.
++		this->commitRequested = true;
++		// Deliver any update left pending while the window was unexposed.
++		if (this->window()->handle()->hasPendingUpdateRequest()) {
++			this->window()->handle()->deliverUpdateRequest();
++			break;
++		}
++		this->renderFrame();
++		break;
++	default: break;
++	}
++
++	return false;
++}
++
++bool WaylandRenderControl::initializeScene() {
++	auto* window = this->window();
++	driveAnimations();
++
++	// Connect the tracker before QQuickRenderControl::initialize() emits sceneGraphInitialized.
++	auto* base = qobject_cast<QsQuickWindowBase*>(window);
++	if (!this->tracker && base) {
++		this->tracker = new qs::window::WindowDamageTracker(base);
++	}
++
++	this->rhi = sharedRhi(window->requestedFormat());
++	if (this->rhi) window->setGraphicsDevice(QQuickGraphicsDevice::fromRhi(this->rhi.get()));
++
++	if (!this->rhi || !this->initialize()) {
++		this->rhi.reset();
++		emit window->sceneGraphError(
++		    QQuickWindow::ContextNotAvailable,
++		    QStringLiteral("Failed to initialize the render control.")
++		);
++		return false;
++	}
++
++	auto* manager = buffer::WlBufferManager::instance();
++	if (!manager->isReady()) {
++		// clang-format off
++		QObject::connect(manager, &buffer::WlBufferManager::ready, this, &WaylandRenderControl::scheduleFrame, Qt::SingleShotConnection);
++		// clang-format on
++		manager->initWindow(window);
++	}
++
++	return true;
++}
++
++void WaylandRenderControl::renderFrame() {
++	auto* window = this->window();
++	if (!window->isExposed()) return;
++	// Allow the first frame with updates disabled; see QSGThreadedRenderLoop::handleExposure().
++	if (this->presented && !QQuickWindowPrivate::get(window)->updatesEnabled) return;
++	if (!this->rhi && !this->initializeScene()) return;
++	if (!buffer::WlBufferManager::instance()->isReady()) return;
++
++	if (this->presented && !this->limiter.permitted()) return;
++
++	this->polishing = true;
++	this->polishItems();
++	this->polishing = false;
++
++	auto* waylandWindow = dynamic_cast<QtWaylandClient::QWaylandWindow*>(window->handle());
++	if (!waylandWindow || !window->isExposed()) return;
++
++	auto* decoration = waylandWindow->decoration();
++	auto scale = waylandWindow->scale();
++	auto surfaceSize = waylandWindow->surfaceSize();
++	auto pixelSize = surfaceSize * scale;
++	auto alpha = decoration || window->requestedFormat().hasAlpha();
++
++	if (pixelSize.isEmpty()) {
++		this->commitWithoutFrame();
++		return;
++	}
++
++	// onBufferReleased() schedules another frame.
++	if (!this->pool.available(pixelSize, alpha)) {
++		this->bufferAwaited = true;
++		return;
++	}
++
++	this->beginFrame();
++	if (!this->rhi->isRecordingFrame()) {
++		qCWarning(logRenderControl) << "Failed to begin a frame for" << window;
++		this->commitWithoutFrame();
++		return;
++	}
++
++	this->sync();
++
++	// Emit frameSwapped even when damage tracking skips the render.
++	auto* tracker = this->tracker;
++	auto repaint = std::exchange(this->repaintRequested, false);
++	if (tracker && !repaint && tracker->damage() == QRegion() && !tracker->pendingPreprocess()) {
++		this->endFrame();
++		this->commitWithoutFrame();
++		QQuickWindowPrivate::get(window)->fireFrameSwapped();
++		return;
++	}
++
++	if (!decoration) this->decoration.reset();
++
++	// Acquire a buffer only after the damage check.
++	QRhiRenderTarget* target = nullptr;
++	auto* buffer = this->pool.acquire(window, this->rhi.get(), pixelSize, alpha);
++	if (buffer) {
++		auto contentSize = waylandWindow->geometry().size() * scale;
++		target = decoration ? this->decorationTarget(contentSize) : buffer->renderTarget.get();
++	}
++
++	if (!target) {
++		this->abortFrame();
++		return;
++	}
++
++	auto renderTarget = QQuickRenderTarget::fromRhiRenderTarget(target);
++	// Match the surface orientation when the framebuffer's Y axis points up.
++	renderTarget.setMirrorVertically(this->rhi->isYUpInFramebuffer());
++	window->setRenderTarget(renderTarget);
++
++	if (tracker) tracker->beginRender();
++	this->render();
++
++	if (decoration) {
++		auto margins = waylandWindow->clientSideMargins();
++		auto offset = (QPointF(margins.left(), margins.top()) * scale).toPoint();
++		if (!this->drawDecoration(decoration->contentImage(), buffer, offset)) {
++			this->abortFrame();
++			return;
++		}
++	}
++
++	this->endFrame();
++	// The buffer is committed without explicit sync, and QRhiGles2::endOffscreenFrame() only flushes.
++	buffer->buffer->finish();
++
++	// Collect changes made during render; WindowDamageTracker::sync() forces full damage with margins.
++	auto damage = tracker ? tracker->damage() : std::nullopt;
++	auto surfaceDamage = QRegion(QRect(QPoint(), surfaceSize));
++	if (damage) {
++		auto surfaceScale = window->effectiveDevicePixelRatio() / scale;
++		surfaceDamage = surfaceRegion(*damage, surfaceScale, surfaceSize);
++	}
++
++	auto ref = WlBufferRef(buffer->buffer->buffer(), surfaceSize);
++	waylandWindow->safeCommit(&ref, surfaceDamage);
++	QQuickWindowPrivate::get(window)->fireFrameSwapped();
++	// Keep the damage until safeCommit() accepts a buffer.
++	if (!ref.busy()) return;
++
++	buffer->busy = true;
++	this->limiter.presented();
++	this->commitRequested = false;
++	this->presented = true;
++	if (!tracker) return;
++	tracker->presented();
++	// Redraw stale layer textures carried over by SceneDamageTracker::presented().
++	if (tracker->pendingDamage()) this->scheduleFrame();
++}
++
++void WaylandRenderControl::abortFrame() {
++	this->endFrame();
++	this->commitWithoutFrame();
++	emit this->window()->sceneGraphError(
++	    QQuickWindow::ContextNotAvailable,
++	    QStringLiteral("Failed to create a buffer for the window.")
++	);
++}
++
++void WaylandRenderControl::commitWithoutFrame() {
++	if (!this->commitRequested) return;
++	this->commitRequested = false;
++
++	if (auto* window = dynamic_cast<QtWaylandClient::QWaylandWindow*>(this->window()->handle())) {
++		window->commit();
++	}
++}
++
++QRhiRenderTarget* WaylandRenderControl::decorationTarget(QSize size) {
++	if (this->decoration && this->decoration->size == size) {
++		return this->decoration->renderTarget.get();
++	}
++
++	auto target = std::make_unique<DecorationTarget>();
++	target->size = size;
++	target->content.reset(
++	    this->rhi->newTexture(QRhiTexture::RGBA8, size, 1, QRhiTexture::RenderTarget)
++	);
++	target->depthStencil.reset(this->rhi->newRenderBuffer(QRhiRenderBuffer::DepthStencil, size));
++
++	auto description = QRhiTextureRenderTargetDescription(QRhiColorAttachment(target->content.get()));
++	description.setDepthStencilBuffer(target->depthStencil.get());
++	target->renderTarget.reset(this->rhi->newTextureRenderTarget(description));
++	target->renderPass.reset(target->renderTarget->newCompatibleRenderPassDescriptor());
++	target->renderTarget->setRenderPassDescriptor(target->renderPass.get());
++
++	if (!target->content->create() || !target->depthStencil->create()
++	    || !target->renderTarget->create())
++	{
++		return nullptr;
++	}
++
++	this->decoration = std::move(target);
++	return this->decoration->renderTarget.get();
++}
++
++// Replace the decoration's content area, including transparent pixels.
++bool WaylandRenderControl::drawDecoration(
++    const QImage& image,
++    SurfaceBuffer* buffer,
++    QPoint offset
++) {
++	auto* target = this->decoration.get();
++
++	if (!target->decoration || target->decoration->pixelSize() != image.size()) {
++		target->decoration.reset(this->rhi->newTexture(QRhiTexture::RGBA8, image.size()));
++		target->decorationKey = 0;
++		if (!target->decoration->create()) {
++			target->decoration.reset();
++			return false;
++		}
++	}
++
++	auto* updates = this->rhi->nextResourceUpdateBatch();
++	if (image.cacheKey() != target->decorationKey) {
++		target->decorationKey = image.cacheKey();
++		auto converted = image.convertToFormat(QImage::Format_RGBA8888_Premultiplied);
++		updates->uploadTexture(target->decoration.get(), converted);
++	}
++
++	auto bufferRect = QRect(QPoint(), buffer->size);
++
++	QRhiTextureCopyDescription frame;
++	frame.setPixelSize(QRect(QPoint(), image.size()).intersected(bufferRect).size());
++	updates->copyTexture(buffer->texture.get(), target->decoration.get(), frame);
++
++	QRhiTextureCopyDescription content;
++	content.setDestinationTopLeft(offset);
++	content.setPixelSize(QRect(offset, target->size).intersected(bufferRect).size());
++	updates->copyTexture(buffer->texture.get(), target->content.get(), content);
++
++	this->commandBuffer()->resourceUpdate(updates);
++	return true;
++}
++
++} // namespace qs::wayland::render
++
++// NOLINTNEXTLINE(misc-use-internal-linkage)
++void installRenderControl() {
++	qs::window::WindowRenderControl::setFactory(&qs::wayland::render::createRenderControl);
++}
+diff --git a/src/wayland/rendercontrol.hpp b/src/wayland/rendercontrol.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..b2dc89a4ae2fd93298699101385fc2d6947758b4
+--- /dev/null
++++ b/src/wayland/rendercontrol.hpp
+@@ -0,0 +1,127 @@
++#pragma once
++
++#include <memory>
++#include <vector>
++
++#include <qcoreevent.h>
++#include <qimage.h>
++#include <qobject.h>
++#include <qpoint.h>
++#include <qquickwindow.h>
++#include <qsize.h>
++#include <qtclasshelpermacros.h>
++#include <qtimer.h>
++#include <qtmetamacros.h>
++#include <qtypes.h>
++#include <rhi/qrhi.h>
++#include <wayland-client-protocol.h>
++
++#include "../window/framelimiter.hpp"
++#include "../window/rendercontrol.hpp"
++#include "buffer/manager.hpp"
++#include "buffer/qsg.hpp"
++
++namespace qs::window {
++class WindowDamageTracker;
++}
++
++namespace qs::wayland::render {
++
++class SurfaceBufferPool;
++class WaylandRenderControl;
++
++class SurfaceBuffer {
++public:
++	SurfaceBuffer() = default;
++	~SurfaceBuffer();
++	Q_DISABLE_COPY_MOVE(SurfaceBuffer);
++
++	SurfaceBufferPool* pool = nullptr;
++	QSize size;
++	bool alpha = false;
++	// Set by renderFrame(), cleared by SurfaceBufferPool::onRelease().
++	bool busy = false;
++	// Keep the dmabuf alive until the GL objects are destroyed.
++	std::unique_ptr<buffer::WlBuffer> buffer;
++	std::unique_ptr<buffer::WlBufferQSGTexture> import;
++	std::unique_ptr<QRhiTexture> texture;
++	std::shared_ptr<QRhiRenderBuffer> depthStencil;
++	std::unique_ptr<QRhiRenderPassDescriptor> renderPass;
++	std::unique_ptr<QRhiTextureRenderTarget> renderTarget;
++};
++
++class SurfaceBufferPool {
++public:
++	explicit SurfaceBufferPool(WaylandRenderControl* control): control(control) {}
++
++	[[nodiscard]] bool available(QSize size, bool alpha) const;
++	// Requires available(size, alpha).
++	SurfaceBuffer* acquire(QQuickWindow* window, QRhi* rhi, QSize size, bool alpha);
++	void clear();
++	// Drops idle buffers other than the last acquired one.
++	bool trim();
++	// Lets trim() drop the last acquired buffer too.
++	void forget() { this->current = nullptr; }
++
++private:
++	static void onRelease(void* data, wl_buffer* buffer);
++	static const wl_buffer_listener LISTENER;
++
++	SurfaceBuffer* create(QQuickWindow* window, QRhi* rhi, QSize size, bool alpha);
++
++	std::vector<std::unique_ptr<SurfaceBuffer>> buffers;
++	std::shared_ptr<QRhiRenderBuffer> depthStencil;
++	SurfaceBuffer* current = nullptr;
++	WaylandRenderControl* control;
++};
++
++// Separate content target for drawDecoration().
++struct DecorationTarget {
++	QSize size;
++	std::unique_ptr<QRhiTexture> content;
++	std::unique_ptr<QRhiRenderBuffer> depthStencil;
++	std::unique_ptr<QRhiRenderPassDescriptor> renderPass;
++	std::unique_ptr<QRhiTextureRenderTarget> renderTarget;
++	std::unique_ptr<QRhiTexture> decoration;
++	qint64 decorationKey = 0;
++};
++
++class WaylandRenderControl: public qs::window::WindowRenderControl {
++	Q_OBJECT;
++
++public:
++	WaylandRenderControl();
++	~WaylandRenderControl() override;
++	Q_DISABLE_COPY_MOVE(WaylandRenderControl);
++
++	void requestCommit() override;
++	bool eventFilter(QObject* watched, QEvent* event) override;
++	void onBufferReleased();
++
++private slots:
++	void scheduleFrame();
++	void onRenderRequested();
++	void trimBuffers();
++
++private:
++	bool initializeScene();
++	void renderFrame();
++	void abortFrame();
++	void commitWithoutFrame();
++	QRhiRenderTarget* decorationTarget(QSize size);
++	bool drawDecoration(const QImage& image, SurfaceBuffer* buffer, QPoint offset);
++
++	std::shared_ptr<QRhi> rhi;
++	SurfaceBufferPool pool;
++	std::unique_ptr<DecorationTarget> decoration;
++	qs::window::WindowDamageTracker* tracker = nullptr;
++	QTimer trimTimer;
++	qs::window::FrameLimiter limiter;
++	bool bufferAwaited = false;
++	bool commitRequested = false;
++	bool presented = false;
++	bool repaintRequested = false;
++	bool polishing = false;
++};
++
++} // namespace qs::wayland::render
+diff --git a/src/wayland/session_lock.cpp b/src/wayland/session_lock.cpp
+index 4ced84490d17cc54e8c2f229cf003e5db5c048df..a4a92b1b207a0ed941bb1e74cf94e6ea43e9d24a 100644
+--- a/src/wayland/session_lock.cpp
++++ b/src/wayland/session_lock.cpp
+@@ -20,6 +20,7 @@
+ #include "../core/qmlscreen.hpp"
+ #include "../core/reload.hpp"
+ #include "../window/proxywindow.hpp"
++#include "../window/rendercontrol.hpp"
+ #include "session_lock/session_lock.hpp"
+ 
+ WlSessionLock::~WlSessionLock() {
+@@ -245,7 +246,7 @@ void WlSessionLockSurface::onReload(QObject* oldInstance) {
+ 	}
+ 
+ 	if (this->window == nullptr) {
+-		this->window = new QsQuickWindowBase();
++		this->window = new QsQuickWindowBase(qs::window::WindowRenderControl::create());
+ 
+ 		// needed for vulkan dmabuf import, qt ignores these if not applicable
+ 		auto graphicsConfig = this->window->graphicsConfiguration();
+diff --git a/src/wayland/wlr_layershell/surface.cpp b/src/wayland/wlr_layershell/surface.cpp
+index e260f6fc48a76188d4ffcbe79b2dbbfb58a19eca..4b4f0225a4a13ea02b2799e1cda7b0d2e60758aa 100644
+--- a/src/wayland/wlr_layershell/surface.cpp
++++ b/src/wayland/wlr_layershell/surface.cpp
+@@ -10,6 +10,7 @@
+ #include <private/qwaylandsurface_p.h>
+ #include <private/qwaylandwindow_p.h>
+ #include <qlogging.h>
++#include <qobject.h>
+ #include <qrect.h>
+ #include <qsize.h>
+ #include <qtversionchecks.h>
+@@ -20,6 +21,7 @@
+ #include <wayland-xdg-shell-client-protocol.h>
+ 
+ #include "../../window/panelinterface.hpp"
++#include "../../window/proxywindow.hpp"
+ #include "../activation.hpp"
+ #include "shell_integration.hpp"
+ #include "wlr_layershell.hpp"
+@@ -77,7 +79,10 @@ toWaylandKeyboardFocus(const WlrKeyboardFocus::Enum& focus) noexcept {
+ } // namespace
+ 
+ void LayerSurfaceBridge::commitState() {
+-	if (this->surface) this->surface->commit();
++	if (!this->surface) return;
++	this->surface->commit();
++
++	if (auto* window = qobject_cast<QsQuickWindowBase*>(this->parent())) window->requestCommit();
+ }
+ 
+ LayerSurfaceBridge* LayerSurfaceBridge::get(QWindow* window) {
+diff --git a/src/window/CMakeLists.txt b/src/window/CMakeLists.txt
+index eded4cd033cf96ef16a518a4d220652dd14d20d6..ed95f0cb66fdaa03905d8e3012d8dfef002464bb 100644
+--- a/src/window/CMakeLists.txt
++++ b/src/window/CMakeLists.txt
+@@ -4,6 +4,8 @@ qt_add_library(quickshell-window STATIC
+ 	panelinterface.cpp
+ 	floatingwindow.cpp
+ 	popupwindow.cpp
++	damage.cpp
++	rendercontrol.cpp
+ )
+ 
+ qt_add_qml_module(quickshell-window
+diff --git a/src/window/damage.cpp b/src/window/damage.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..8baaf2fce2c18528d705553aed5617466f246e88
+--- /dev/null
++++ b/src/window/damage.cpp
+@@ -0,0 +1,614 @@
++#include "damage.hpp"
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstring>
++#include <limits>
++#include <memory>
++#include <optional>
++#include <typeinfo>
++#include <utility>
++
++#include <private/qquickwindow_p.h>
++#include <private/qsgabstractrenderer_p.h>
++#include <private/qsgadaptationlayer_p.h>
++#include <private/qsgdefaultinternalimagenode_p.h>
++#include <private/qsgdefaultinternalrectanglenode_p.h>
++#include <private/qsgdistancefieldglyphnode_p_p.h>
++#include <private/qsgmaterialshader_p.h>
++#include <private/qsgrenderer_p.h>
++#include <qcolor.h>
++#include <qfile.h>
++#include <qhash.h>
++#include <qiodevice.h>
++#include <qlist.h>
++#include <qlogging.h>
++#include <qloggingcategory.h>
++#include <qmap.h>
++#include <qmatrix4x4.h>
++#include <qobject.h>
++#include <qpoint.h>
++#include <qquickwindow.h>
++#include <qrect.h>
++#include <qregion.h>
++#include <qset.h>
++#include <qsgflatcolormaterial.h>
++#include <qsggeometry.h>
++#include <qsgmaterial.h>
++#include <qsgmaterialshader.h>
++#include <qsgmaterialtype.h>
++#include <qsgnode.h>
++#include <qsgrendererinterface.h>
++#include <qsgtexturematerial.h>
++#include <qsgvertexcolormaterial.h>
++#include <qsize.h>
++#include <qstring.h>
++#include <qtclasshelpermacros.h>
++#include <qtypes.h>
++#include <qwindow.h>
++#include <rhi/qshader.h>
++#include <span>
++
++#include "../core/logcat.hpp"
++#include "proxywindow.hpp"
++
++namespace qs::window {
++
++namespace {
++
++QS_LOGGING_CATEGORY(logDamage, "quickshell.window.damage", QtWarningMsg);
++constexpr qsizetype MAX_DAMAGE_RECTS = 32;
++
++// Glyph shader allowlist for boundedGlyphShader(); windowRect() adds the pixel margin.
++constexpr auto GLYPH_SHADERS = std::array {
++    ":/qt-project.org/scenegraph/shaders_ng/textmask.vert.qsb",
++    ":/qt-project.org/scenegraph/shaders_ng/styledtext.vert.qsb",
++    ":/qt-project.org/scenegraph/shaders_ng/outlinedtext.vert.qsb",
++    ":/qt-project.org/scenegraph/shaders_ng/distancefieldtext.vert.qsb",
++    ":/qt-project.org/scenegraph/shaders_ng/distancefieldoutlinetext.vert.qsb",
++    ":/qt-project.org/scenegraph/shaders_ng/distancefieldshiftedtext.vert.qsb",
++    ":/qt-project.org/scenegraph/shaders_ng/hiqsubpixeldistancefieldtext.vert.qsb",
++    ":/qt-project.org/scenegraph/shaders_ng/loqsubpixeldistancefieldtext.vert.qsb",
++};
++
++// Effect shader allowlist for boundedEffectShader().
++constexpr auto EFFECT_SHADERS = std::array {
++    ":/data/shaders/multieffect_c.vert.qsb",
++    ":/data/shaders/multieffect_cs.vert.qsb",
++    ":/data/shaders/bluritems.vert.qsb",
++    ":/data/shaders/rectangularshadow.vert.qsb",
++};
++
++bool isFinite(const QRectF& rect) {
++	return std::isfinite(rect.left()) && std::isfinite(rect.top()) && std::isfinite(rect.right())
++	    && std::isfinite(rect.bottom());
++}
++
++QRegion uniteRects(const QList<QRect>& rects) {
++	QRect bounds;
++	for (const auto& rect: rects) bounds |= rect;
++	if (rects.size() > MAX_DAMAGE_RECTS) return bounds;
++
++	QRegion region;
++	for (const auto& rect: rects) {
++		auto covers = [&rect](const QRect& other) {
++			return other.left() <= rect.left() && other.top() <= rect.top()
++			    && other.right() >= rect.right() && other.bottom() >= rect.bottom();
++		};
++
++		if (covers(region.boundingRect()) && std::ranges::any_of(region, covers)) continue;
++		region += rect;
++	}
++
++	return region.rectCount() > MAX_DAMAGE_RECTS ? QRegion(bounds) : region;
++}
++
++} // namespace
++
++// Collects damage through nodeChanged(); unrecognized geometry falls back to full damage.
++class SceneDamageTracker: public QSGAbstractRenderer {
++public:
++	SceneDamageTracker() = default;
++	~SceneDamageTracker() override { this->setRootNode(nullptr); }
++	Q_DISABLE_COPY_MOVE(SceneDamageTracker);
++
++	void setFrame(const QSize& size, qreal scale, const QColor& color, bool full);
++	void markFull() { this->full = true; }
++	void beginRender() { this->rendering = true; }
++	void renderScene() override;
++	[[nodiscard]] std::optional<QRegion> damage() const;
++	[[nodiscard]] bool pendingPreprocess() const { return this->unmeasured; }
++	[[nodiscard]] bool pendingDamage() const { return !this->frameDamage.isEmpty(); }
++	void presented();
++
++protected:
++	void nodeChanged(QSGNode* node, QSGNode::DirtyState state) override;
++
++private:
++	// Cached bounds in parent coordinates; see refresh().
++	struct Subtree {
++		QRectF rect;
++		bool unbounded = false;
++		bool antialiased = false;
++
++		Subtree& operator|=(const Subtree& other) {
++			if (!other.rect.isEmpty()) this->rect |= other.rect;
++			this->unbounded |= other.unbounded;
++			this->antialiased |= other.antialiased;
++			return *this;
++		}
++	};
++
++	static constexpr Subtree UNBOUNDED {.rect = {}, .unbounded = true, .antialiased = false};
++
++	struct GlyphAtlas {
++		const QSGDistanceFieldTextMaterial* material = nullptr;
++		QSize size;
++	};
++
++	bool boundedShader(QSGGeometryNode* node, bool glyph, QSGMaterial* material);
++	bool boundedGlyphShader(QSGMaterial* material);
++	bool boundedEffectShader(QSGMaterial* material);
++	void forget(QSGNode* node);
++	void forgetChildren(QSGNode* node);
++	void addDamage(const QRectF& rect);
++	[[nodiscard]] QRectF windowRect(QSGNode* node) const;
++	Subtree refresh(QSGNode* node);
++	void propagate(QSGNode* node, Subtree subtree);
++	Subtree measureGeometry(QSGGeometryNode* node);
++	void recordGlyphAtlas(QSGGeometryNode* node);
++
++	std::array<QShader, EFFECT_SHADERS.size()> effectShaders {};
++	QHash<QSGMaterialType*, bool> glyphShaders;
++	QHash<QSGNode*, Subtree> subtrees;
++	QHash<QSGNode*, Subtree> localBounds;
++	QSet<QSGNode*> dirty;
++	QList<QSGNode*> dirtyNodes;
++	QSet<QSGNode*> forgottenDirty;
++	QList<QSGNode*> topmost;
++	QSet<QSGNode*> stale;
++	QSet<QSGNode*> renderNodes;
++	QSet<QSGNode*> staleTextures;
++	QMap<QSGNode*, GlyphAtlas> glyphAtlases;
++	QList<QRect> pending;
++	QRegion frameDamage;
++	QRegion nextDamage;
++	QSize size;
++	qreal scale = 1;
++	QColor color;
++	bool full = true;
++	bool unboundedFrame = false;
++	bool unmeasured = false;
++	bool rendering = false;
++	bool loggedEffectShader = false;
++};
++
++bool SceneDamageTracker::boundedShader(QSGGeometryNode* node, bool glyph, QSGMaterial* material) {
++	if (!material) return false;
++
++	const auto& type = typeid(*material);
++	if (type == typeid(QSGFlatColorMaterial) || type == typeid(QSGVertexColorMaterial)
++	    || type == typeid(QSGOpaqueTextureMaterial) || type == typeid(QSGTextureMaterial)
++	    || type == typeid(QSGSmoothColorMaterial) || type == typeid(QSGSmoothTextureMaterial))
++	{
++		return true;
++	}
++
++	if (glyph) return this->boundedGlyphShader(material);
++	if (!dynamic_cast<QSGShaderEffectNode*>(node)) return false;
++	// RequiresFullMatrix marks custom vertex shaders; see QSGRhiShaderEffectNode::syncMaterial().
++	if (!material->flags().testFlag(QSGMaterial::RequiresFullMatrix)) return true;
++	return this->boundedEffectShader(material);
++}
++
++bool SceneDamageTracker::boundedGlyphShader(QSGMaterial* material) {
++	auto cached = this->glyphShaders.constFind(material->type());
++	if (cached != this->glyphShaders.cend()) return *cached;
++
++	auto shader = std::unique_ptr<QSGMaterialShader>(
++	    material->createShader(QSGRendererInterface::RenderMode2D)
++	);
++	auto file =
++	    QSGMaterialShaderPrivate::get(shader.get())->shaderFileNames.value(QShader::VertexStage);
++	auto bounded =
++	    std::ranges::any_of(GLYPH_SHADERS, [&file](const char* path) { return file == path; });
++	if (!bounded) qCDebug(logDamage) << "Unrecognized glyph vertex shader:" << file;
++
++	this->glyphShaders.insert(material->type(), bounded);
++	return bounded;
++}
++
++bool SceneDamageTracker::boundedEffectShader(QSGMaterial* material) {
++	auto shader = std::unique_ptr<QSGMaterialShader>(
++	    material->createShader(QSGRendererInterface::RenderMode2D)
++	);
++	auto vertex = QSGMaterialShaderPrivate::get(shader.get())->shader(QShader::VertexStage);
++	if (!vertex.isValid()) return false;
++	if (std::ranges::find(this->effectShaders, vertex) != this->effectShaders.end()) return true;
++
++	for (size_t i = 0; i < EFFECT_SHADERS.size(); i++) {
++		auto& cached = this->effectShaders.at(i);
++		if (cached.isValid()) continue;
++
++		auto file = QFile(QString(EFFECT_SHADERS.at(i)));
++		if (!file.open(QIODevice::ReadOnly)) continue;
++		cached = QShader::fromSerialized(file.readAll());
++		if (cached == vertex) return true;
++	}
++
++	if (!this->loggedEffectShader) {
++		this->loggedEffectShader = true;
++		qCDebug(logDamage) << "Unrecognized effect vertex shader; using full damage.";
++	}
++
++	return false;
++}
++
++void SceneDamageTracker::setFrame(const QSize& size, qreal scale, const QColor& color, bool full) {
++	this->full |= full || this->size != size || this->scale != scale || this->color != color;
++	this->rendering = false;
++	this->size = size;
++	this->scale = scale;
++	this->color = color;
++}
++
++void SceneDamageTracker::nodeChanged(QSGNode* node, QSGNode::DirtyState state) {
++	// Capture old bounds now, before an ancestor's transform can change later in the sync.
++	if (this->subtrees.contains(node)) this->addDamage(this->windowRect(node));
++	if (state.testFlag(QSGNode::DirtyNodeRemoved)) {
++		this->forget(node);
++		return;
++	}
++
++	// Carry layer updates during rendering into the next frame; see QSGRhiLayer::grab().
++	if (this->rendering && state.testFlag(QSGNode::DirtyMaterial)
++	    && node->flags().testFlag(QSGNode::UsePreprocess))
++	{
++		this->staleTextures.insert(node);
++	}
++
++	// refresh() skips blocked subtrees; discard bounds that may go stale while blocked.
++	if (node->isSubtreeBlocked()) this->forgetChildren(node);
++	if (this->dirty.contains(node)) return;
++
++	this->dirty.insert(node);
++	// forget() leaves the node in dirtyNodes, so don't append it twice.
++	if (!this->forgottenDirty.contains(node)) this->dirtyNodes.append(node);
++}
++
++void SceneDamageTracker::forget(QSGNode* node) {
++	// renderScene() checks dirty before dereferencing entries left in dirtyNodes.
++	if (this->dirty.remove(node)) this->forgottenDirty.insert(node);
++	this->subtrees.remove(node);
++	this->localBounds.remove(node);
++	this->renderNodes.remove(node);
++	this->staleTextures.remove(node);
++	this->glyphAtlases.remove(node);
++	this->forgetChildren(node);
++}
++
++void SceneDamageTracker::forgetChildren(QSGNode* node) {
++	for (auto* child = node->firstChild(); child; child = child->nextSibling()) {
++		this->forget(child);
++	}
++}
++
++void SceneDamageTracker::addDamage(const QRectF& rect) {
++	auto aligned = rect.toAlignedRect();
++	if (aligned.isEmpty()) return;
++	this->pending.append(aligned);
++}
++
++QRectF SceneDamageTracker::windowRect(QSGNode* node) const {
++	auto subtree = this->subtrees.value(node);
++	auto window = QRectF(QPointF(), this->size);
++	if (subtree.unbounded) return window;
++	if (subtree.rect.isEmpty()) return QRectF();
++
++	QMatrix4x4 matrix;
++	for (auto* parent = node->parent(); parent; parent = parent->parent()) {
++		if (parent->type() != QSGNode::TransformNodeType) continue;
++		// NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast)
++		matrix = static_cast<QSGTransformNode*>(parent)->matrix() * matrix;
++	}
++
++	if (!matrix.isAffine()) return window;
++	auto rect = matrix.mapRect(subtree.rect);
++	if (!isFinite(rect)) return window;
++	if (!subtree.antialiased) return rect;
++
++	// Include a pixel margin for the antialiased materials selected in measureGeometry().
++	auto pixel = 1 / this->scale;
++	return rect.adjusted(-pixel, -pixel, pixel, pixel);
++}
++
++SceneDamageTracker::Subtree SceneDamageTracker::refresh(QSGNode* node) {
++	Subtree subtree;
++	if (node->isSubtreeBlocked()) {
++		this->subtrees.insert(node, subtree);
++		return subtree;
++	}
++
++	QMatrix4x4 matrix;
++	switch (node->type()) {
++	case QSGNode::GeometryNodeType: {
++		// NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast)
++		auto* geometry = static_cast<QSGGeometryNode*>(node);
++		auto local = this->localBounds.constFind(node);
++		if (local == this->localBounds.cend() || this->dirty.contains(node)) {
++			local = this->localBounds.insert(node, this->measureGeometry(geometry));
++			this->recordGlyphAtlas(geometry);
++		}
++
++		subtree = *local;
++		break;
++	}
++	case QSGNode::TransformNodeType:
++		// NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast)
++		matrix = static_cast<QSGTransformNode*>(node)->matrix();
++		subtree.unbounded = !matrix.isAffine();
++		break;
++	case QSGNode::RenderNodeType:
++		this->renderNodes.insert(node);
++		subtree.unbounded = true;
++		break;
++	default: break;
++	}
++
++	for (auto* child = node->firstChild(); child; child = child->nextSibling()) {
++		auto cached = this->subtrees.constFind(child);
++		auto entry = cached == this->subtrees.cend() || this->stale.contains(child)
++		               ? this->refresh(child)
++		               : *cached;
++		entry.rect = matrix.mapRect(entry.rect);
++		entry.unbounded |= !isFinite(entry.rect);
++		subtree |= entry;
++	}
++
++	this->subtrees.insert(node, subtree);
++	return subtree;
++}
++
++// Cached bounds only grow here; refresh() can shrink them later.
++void SceneDamageTracker::propagate(QSGNode* node, Subtree subtree) {
++	for (auto* parent = node->parent(); parent; parent = parent->parent()) {
++		auto cached = this->subtrees.find(parent);
++		if (cached == this->subtrees.end()) return;
++
++		if (parent->type() == QSGNode::TransformNodeType) {
++			// NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast)
++			const auto& matrix = static_cast<QSGTransformNode*>(parent)->matrix();
++			subtree.rect = matrix.mapRect(subtree.rect);
++			subtree.unbounded |= !matrix.isAffine() || !isFinite(subtree.rect);
++		}
++
++		*cached |= subtree;
++	}
++}
++
++SceneDamageTracker::Subtree SceneDamageTracker::measureGeometry(QSGGeometryNode* node) {
++	auto glyph = dynamic_cast<QSGGlyphNode*>(node) != nullptr;
++	if (!this->boundedShader(node, glyph, node->material())) return UNBOUNDED;
++	if (node->opaqueMaterial() && !this->boundedShader(node, glyph, node->opaqueMaterial())) {
++		return UNBOUNDED;
++	}
++
++	auto* geometry = node->geometry();
++	// Don't skip frames with unfinished glyph geometry; see QSGDefaultGlyphNode::preprocess().
++	if (!geometry || geometry->vertexCount() == 0) {
++		this->unmeasured |= node->flags().testFlag(QSGNode::UsePreprocess);
++		return {};
++	}
++
++	if (geometry->attributeCount() == 0) return UNBOUNDED;
++
++	const auto& position = *geometry->attributes();
++	if (position.type != QSGGeometry::FloatType || position.tupleSize != 2
++	    || !position.isVertexCoordinate)
++	{
++		return UNBOUNDED;
++	}
++
++	auto mode = geometry->drawingMode();
++	if (mode != QSGGeometry::DrawTriangles && mode != QSGGeometry::DrawTriangleStrip
++	    && mode != QSGGeometry::DrawTriangleFan)
++	{
++		return UNBOUNDED;
++	}
++
++	auto left = std::numeric_limits<float>::max();
++	auto top = left;
++	auto right = std::numeric_limits<float>::lowest();
++	auto bottom = right;
++	auto stride = static_cast<size_t>(geometry->sizeOfVertex());
++	auto vertices = std::span(
++	    static_cast<const char*>(geometry->vertexData()),
++	    stride * static_cast<size_t>(geometry->vertexCount())
++	);
++
++	for (auto i = 0; i < geometry->vertexCount(); i++) {
++		QSGGeometry::Point2D point = {};
++		std::memcpy(&point, vertices.data(), sizeof(point));
++		if (!std::isfinite(point.x) || !std::isfinite(point.y)) return UNBOUNDED;
++		left = std::min(left, point.x);
++		top = std::min(top, point.y);
++		right = std::max(right, point.x);
++		bottom = std::max(bottom, point.y);
++		vertices = vertices.subspan(stride);
++	}
++
++	auto* material = node->material();
++	const auto& type = typeid(*material);
++	auto antialiased =
++	    glyph || type == typeid(QSGSmoothColorMaterial) || type == typeid(QSGSmoothTextureMaterial);
++
++	auto rect = QRectF(QPointF(left, top), QPointF(right, bottom));
++	return {.rect = rect, .unbounded = false, .antialiased = antialiased};
++}
++
++void SceneDamageTracker::recordGlyphAtlas(QSGGeometryNode* node) {
++	auto* material = dynamic_cast<QSGDistanceFieldTextMaterial*>(node->material());
++	if (!material || !material->texture()) {
++		this->glyphAtlases.remove(node);
++		return;
++	}
++
++	this->glyphAtlases.insert(node, {.material = material, .size = material->texture()->size});
++}
++
++void SceneDamageTracker::renderScene() {
++	// Mark paths below dirty ancestors so refresh() reaches their dirty descendants.
++	for (auto* node: std::as_const(this->dirtyNodes)) {
++		if (!this->dirty.contains(node)) continue;
++
++		auto* ancestor = node->parent();
++		while (ancestor && !this->dirty.contains(ancestor) && !this->stale.contains(ancestor)
++		       && !ancestor->isSubtreeBlocked())
++		{
++			ancestor = ancestor->parent();
++		}
++
++		if (!ancestor) {
++			this->topmost.append(node);
++			continue;
++		}
++
++		if (ancestor->isSubtreeBlocked()) continue;
++		for (auto* path = node; path != ancestor; path = path->parent()) this->stale.insert(path);
++	}
++
++	for (auto* node: std::as_const(this->topmost)) {
++		this->propagate(node, this->refresh(node));
++		this->addDamage(this->windowRect(node));
++	}
++
++	this->dirty.clear();
++	this->dirtyNodes.clear();
++	this->forgottenDirty.clear();
++	this->topmost.clear();
++	this->stale.clear();
++
++	// Track atlas resizing separately from node dirtiness; see QSGRhiDistanceFieldGlyphCache::resizeTexture().
++	for (auto [node, atlas]: this->glyphAtlases.asKeyValueRange()) {
++		const auto& size = atlas.material->texture()->size;
++		if (size == atlas.size) continue;
++		atlas.size = size;
++		this->addDamage(this->windowRect(node));
++	}
++
++	this->frameDamage += uniteRects(this->pending);
++	this->pending.clear();
++
++	if (this->rendering) {
++		for (auto* node: std::as_const(this->staleTextures)) {
++			auto rect = this->windowRect(node).toAlignedRect();
++			if (!rect.isEmpty()) this->nextDamage += rect;
++		}
++
++		this->staleTextures.clear();
++		this->rendering = false;
++	}
++	// Keep full damage for render nodes even without a nodeChanged() notification.
++	this->unboundedFrame = !this->renderNodes.isEmpty();
++}
++
++std::optional<QRegion> SceneDamageTracker::damage() const {
++	if (this->full || this->unboundedFrame) return std::nullopt;
++	if (this->frameDamage.rectCount() > MAX_DAMAGE_RECTS) {
++		return QRegion(this->frameDamage.boundingRect());
++	}
++
++	return this->frameDamage;
++}
++
++void SceneDamageTracker::presented() {
++	this->frameDamage = std::exchange(this->nextDamage, QRegion());
++	this->full = false;
++	this->unmeasured = false;
++}
++
++WindowDamageTracker::WindowDamageTracker(QsQuickWindowBase* window)
++    : QObject(window)
++    , window(window) {
++	// clang-format off
++	QObject::connect(window, &QQuickWindow::sceneGraphInitialized, this, &WindowDamageTracker::initialize);
++	QObject::connect(window, &QQuickWindow::sceneGraphInvalidated, this, &WindowDamageTracker::invalidate);
++	// Force a full frame when shown again; see sync().
++	QObject::connect(window, &QWindow::visibleChanged, this, &WindowDamageTracker::invalidateFrame);
++	// clang-format on
++}
++
++WindowDamageTracker::~WindowDamageTracker() { this->invalidate(); }
++
++void WindowDamageTracker::initialize() {
++	this->tracker = std::make_unique<SceneDamageTracker>();
++
++	// clang-format off
++	QObject::connect(this->window, &QQuickWindow::beforeSynchronizing, this, &WindowDamageTracker::sync);
++	QObject::connect(this->window, &QQuickWindow::afterSynchronizing, this, &WindowDamageTracker::afterSync);
++	// clang-format on
++}
++
++void WindowDamageTracker::invalidate() {
++	// clang-format off
++	QObject::disconnect(this->window, &QQuickWindow::beforeSynchronizing, this, &WindowDamageTracker::sync);
++	QObject::disconnect(this->window, &QQuickWindow::afterSynchronizing, this, &WindowDamageTracker::afterSync);
++	// clang-format on
++
++	this->tracker.reset();
++}
++
++void WindowDamageTracker::invalidateFrame() { this->invalidated = true; }
++
++void WindowDamageTracker::sync() {
++	// Read pendingFontUpdate before QQuickWindowPrivate::syncSceneGraph() clears it.
++	auto* priv = QQuickWindowPrivate::get(this->window);
++	this->tracker->setFrame(
++	    this->window->size(),
++	    this->window->effectiveDevicePixelRatio(),
++	    this->window->color(),
++	    std::exchange(this->invalidated, false) || priv->pendingFontUpdate
++	        || !this->window->frameMargins().isNull() || !priv->visualizationMode.isEmpty()
++	);
++}
++
++void WindowDamageTracker::afterSync() {
++	// QQuickWindowPrivate::syncSceneGraph() creates the root before afterSynchronizing.
++	this->tracker->setRootNode(QQuickWindowPrivate::get(this->window)->renderer->rootNode());
++}
++
++bool WindowDamageTracker::pendingPreprocess() const {
++	return this->tracker && this->tracker->pendingPreprocess();
++}
++
++bool WindowDamageTracker::pendingDamage() const {
++	return this->tracker && this->tracker->pendingDamage();
++}
++
++void WindowDamageTracker::beginRender() {
++	if (this->tracker) this->tracker->beginRender();
++}
++
++std::optional<QRegion> WindowDamageTracker::damage() {
++	if (!this->tracker) return std::nullopt;
++	this->tracker->renderScene();
++
++	// Keep full damage for one frame after external rendering stops.
++	auto external = this->window->hasRenderReceivers();
++	if (this->externalRendering && !external) this->tracker->markFull();
++	this->externalRendering = external;
++
++	if (external && !this->loggedExternalRendering) {
++		this->loggedExternalRendering = true;
++		qCDebug(logDamage) << "Window has render signal receivers; using full damage.";
++	}
++
++	if (external) return std::nullopt;
++	return this->tracker->damage();
++}
++
++void WindowDamageTracker::presented() {
++	if (this->tracker) this->tracker->presented();
++}
++
++} // namespace qs::window
+diff --git a/src/window/damage.hpp b/src/window/damage.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..aba0382720ca65d3bc5e221ba355c17a62dd692c
+--- /dev/null
++++ b/src/window/damage.hpp
+@@ -0,0 +1,49 @@
++#pragma once
++
++#include <memory>
++#include <optional>
++
++#include <qobject.h>
++#include <qregion.h>
++#include <qtclasshelpermacros.h>
++#include <qtmetamacros.h>
++
++class QsQuickWindowBase;
++
++namespace qs::window {
++
++class SceneDamageTracker;
++
++class WindowDamageTracker: public QObject {
++	Q_OBJECT;
++
++public:
++	explicit WindowDamageTracker(QsQuickWindowBase* window);
++	~WindowDamageTracker() override;
++	Q_DISABLE_COPY_MOVE(WindowDamageTracker);
++
++	// Logical window coordinates; see SceneDamageTracker::windowRect().
++	[[nodiscard]] std::optional<QRegion> damage();
++	// Geometry still needs preprocess; see SceneDamageTracker::measureGeometry().
++	[[nodiscard]] bool pendingPreprocess() const;
++	// Damage carried into the next frame by SceneDamageTracker::presented().
++	[[nodiscard]] bool pendingDamage() const;
++	void beginRender();
++	void presented();
++
++private slots:
++	void initialize();
++	void invalidate();
++	void invalidateFrame();
++	void sync();
++	void afterSync();
++
++private:
++	QsQuickWindowBase* window;
++	std::unique_ptr<SceneDamageTracker> tracker;
++	bool invalidated = false;
++	bool externalRendering = false;
++	bool loggedExternalRendering = false;
++};
++
++} // namespace qs::window
+diff --git a/src/window/framelimiter.hpp b/src/window/framelimiter.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..ffad48011a06d5cb3de46e6fe7bebf1ff969dd8c
+--- /dev/null
++++ b/src/window/framelimiter.hpp
+@@ -0,0 +1,53 @@
++#pragma once
++
++#include <algorithm>
++#include <chrono>
++
++#include <qchronotimer.h>
++#include <qnamespace.h>
++
++#include "rendercontrol.hpp"
++
++namespace qs::window {
++
++// Holds one window to WindowRenderControl::maxFps() (ActivSpot patch). Works on a schedule rather
++// than the gap to the previous frame, so a frame that is a little late doesn't push back the ones
++// after it and the average stays at the cap.
++class FrameLimiter {
++public:
++	FrameLimiter() {
++		this->timer.setSingleShot(true);
++		this->timer.setTimerType(Qt::PreciseTimer);
++	}
++
++	// Emits timeout() when a frame refused by permitted() may be drawn.
++	QChronoTimer timer;
++
++	bool permitted() {
++		if (WindowRenderControl::maxFps() <= 0) return true;
++
++		auto wait = this->next - std::chrono::steady_clock::now();
++		if (wait <= std::chrono::nanoseconds::zero()) return true;
++
++		if (!this->timer.isActive()) {
++			this->timer.setInterval(std::chrono::duration_cast<std::chrono::nanoseconds>(wait));
++			this->timer.start();
++		}
++
++		return false;
++	}
++
++	void presented() {
++		auto fps = WindowRenderControl::maxFps();
++		if (fps <= 0) return;
++
++		auto interval = std::chrono::nanoseconds(1000000000LL / fps);
++		// After a pause start over from now instead of catching up with a burst.
++		this->next = std::max(this->next + interval, std::chrono::steady_clock::now() + interval / 2);
++	}
++
++private:
++	std::chrono::steady_clock::time_point next;
++};
++
++} // namespace qs::window
+diff --git a/src/window/proxywindow.cpp b/src/window/proxywindow.cpp
+index 9c84e2cc6e5573ee1a12342715aa6a45c41ea88e..228833f5270021eb14a870079c829c3fc9c73a6e 100644
+--- a/src/window/proxywindow.cpp
++++ b/src/window/proxywindow.cpp
+@@ -1,4 +1,6 @@
+ #include "proxywindow.hpp"
++#include <algorithm>
++#include <array>
+ #include <functional>
+ 
+ #include <private/qquickitem_p.h>
+@@ -8,6 +10,7 @@
+ #include <qevent.h>
+ #include <qguiapplication.h>
+ #include <qlogging.h>
++#include <qmetaobject.h>
+ #include <qnamespace.h>
+ #include <qobject.h>
+ #include <qpoint.h>
+@@ -33,6 +36,8 @@
+ #include "../core/region.hpp"
+ #include "../core/reload.hpp"
+ #include "../debug/lint.hpp"
++#include "framelimiter.hpp"
++#include "rendercontrol.hpp"
+ #include "windowinterface.hpp"
+ 
+ ProxyWindowBase::ProxyWindowBase(QObject* parent)
+@@ -648,13 +653,24 @@ namespace {
+ QList<std::function<void(QQuickWindow*)>> SCENEGRAPH_INIT_CALLBACKS; // NOLINT
+ }
+ 
+-QsQuickWindowBase::QsQuickWindowBase(QWindow* parent): QQuickWindow(parent) {
++QsQuickWindowBase::QsQuickWindowBase(qs::window::WindowRenderControl* renderControl)
++    : QQuickWindow(renderControl)
++    , renderControl(renderControl) {
+ 	QObject::connect(
+ 	    this,
+ 	    &QQuickWindow::sceneGraphInitialized,
+ 	    this,
+ 	    &ProxiedWindow::onSceneGraphInitialized
+ 	);
++
++	if (renderControl) this->installEventFilter(renderControl);
++}
++
++// Destroy the control first; QQuickRenderControl::~QQuickRenderControl() accesses the window.
++QsQuickWindowBase::~QsQuickWindowBase() { delete this->renderControl; }
++
++void QsQuickWindowBase::requestCommit() {
++	if (this->renderControl) this->renderControl->requestCommit();
+ }
+ 
+ void QsQuickWindowBase::onSceneGraphInitialized() {
+@@ -669,9 +685,35 @@ void QsQuickWindowBase::callOnScenegraphInit(std::function<void(QQuickWindow*)>
+ 	SCENEGRAPH_INIT_CALLBACKS.emplaceBack(cb);
+ }
+ 
++bool QsQuickWindowBase::hasRenderReceivers() const {
++	static const auto renderSignals = std::array {
++	    QMetaMethod::fromSignal(&QQuickWindow::beforeRenderPassRecording),
++	    QMetaMethod::fromSignal(&QQuickWindow::afterRenderPassRecording),
++	    QMetaMethod::fromSignal(&QQuickWindow::afterRendering),
++	};
++
++	return std::ranges::any_of(renderSignals, [this](const QMetaMethod& signal) {
++		return this->isSignalConnected(signal);
++	});
++}
++
++ProxiedWindow::ProxiedWindow(ProxyWindowBase* proxy)
++    : QsQuickWindowBase(qs::window::WindowRenderControl::create())
++    , mProxy(proxy) {
++	// Render control windows have their own limiter, around their own frames.
++	if (QQuickWindowPrivate::get(this)->renderControl) return;
++	this->limiter = std::make_unique<qs::window::FrameLimiter>();
++	QObject::connect(&this->limiter->timer, &QChronoTimer::timeout, this, &QWindow::requestUpdate);
++}
++
++ProxiedWindow::~ProxiedWindow() = default;
++
+ bool ProxiedWindow::event(QEvent* event) {
+ 	if (event->type() == QEvent::DevicePixelRatioChange) {
+ 		emit this->devicePixelRatioChanged();
++	} else if (event->type() == QEvent::UpdateRequest && this->limiter) {
++		if (!this->limiter->permitted()) return true;
++		this->limiter->presented();
+ 	}
+ 
+ 	return this->QQuickWindow::event(event);
+@@ -693,6 +735,7 @@ void ProxyWindowBase::onPolished() {
+ 
+ 		this->window->setFlag(Qt::WindowTransparentForInput, this->mMask != nullptr && mask.isEmpty());
+ 		this->window->setMask(mask);
++		this->window->requestCommit();
+ 
+ 		this->pendingPolish.inputMask = false;
+ 	}
+diff --git a/src/window/proxywindow.hpp b/src/window/proxywindow.hpp
+index f03416ccae6aef266a28d82134f811f2eab64b31..5fa24b9785e3c2b730722baff584d4f1be6a592a 100644
+--- a/src/window/proxywindow.hpp
++++ b/src/window/proxywindow.hpp
+@@ -1,5 +1,7 @@
+ #pragma once
+ 
++#include <memory>
++
+ #include <functional>
+ 
+ #include <qcolor.h>
+@@ -14,6 +16,7 @@
+ #include <qquickitem.h>
+ #include <qquickwindow.h>
+ #include <qsurfaceformat.h>
++#include <qtclasshelpermacros.h>
+ #include <qtmetamacros.h>
+ #include <qtypes.h>
+ #include <qvariant.h>
+@@ -28,6 +31,11 @@
+ class ProxiedWindow;
+ class ProxyWindowContentItem;
+ 
++namespace qs::window {
++class WindowRenderControl;
++class FrameLimiter;
++}
++
+ // Proxy to an actual window exposing a limited property set with the ability to
+ // transfer it to a new window.
+ 
+@@ -256,21 +264,30 @@ class QsQuickWindowBase: public QQuickWindow {
+ 	Q_OBJECT;
+ 
+ public:
+-	explicit QsQuickWindowBase(QWindow* parent = nullptr);
++	explicit QsQuickWindowBase(qs::window::WindowRenderControl* renderControl = nullptr);
++	~QsQuickWindowBase() override;
++	Q_DISABLE_COPY_MOVE(QsQuickWindowBase);
+ 
+ 	static void callOnScenegraphInit(std::function<void(QQuickWindow*)> cb);
+ 
++	[[nodiscard]] bool hasRenderReceivers() const;
++
++	void requestCommit();
++
+ private slots:
+ 	void onSceneGraphInitialized();
++
++private:
++	qs::window::WindowRenderControl* renderControl = nullptr;
+ };
+ 
+ class ProxiedWindow: public QsQuickWindowBase {
+ 	Q_OBJECT;
+ 
+ public:
+-	explicit ProxiedWindow(ProxyWindowBase* proxy, QWindow* parent = nullptr)
+-	    : QsQuickWindowBase(parent)
+-	    , mProxy(proxy) {}
++	explicit ProxiedWindow(ProxyWindowBase* proxy);
++	~ProxiedWindow() override;
++	Q_DISABLE_COPY_MOVE(ProxiedWindow);
+ 
+ 	[[nodiscard]] ProxyWindowBase* proxy() const { return this->mProxy; }
+ 	void setProxy(ProxyWindowBase* proxy) { this->mProxy = proxy; }
+@@ -285,6 +302,7 @@ protected:
+ 
+ private:
+ 	ProxyWindowBase* mProxy;
++	std::unique_ptr<qs::window::FrameLimiter> limiter;
+ };
+ 
+ class ProxyWindowContentItem: public QQuickItem {
+diff --git a/src/window/rendercontrol.cpp b/src/window/rendercontrol.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..b5ad23f99c2863d53313bf235b4a4cead20ea45f
+--- /dev/null
++++ b/src/window/rendercontrol.cpp
+@@ -0,0 +1,48 @@
++#include "rendercontrol.hpp"
++
++#include <qlogging.h>
++#include <qloggingcategory.h>
++#include <qpoint.h>
++#include <qquickwindow.h>
++#include <qsgrendererinterface.h>
++#include <qwindow.h>
++
++#include "../core/logcat.hpp"
++
++namespace qs::window {
++
++namespace {
++QS_LOGGING_CATEGORY(logRenderControl, "quickshell.window.rendercontrol", QtWarningMsg);
++WindowRenderControl* (*FACTORY)() = nullptr; // NOLINT
++bool ENABLED = false;                        // NOLINT
++int MAX_FPS = 0;                             // NOLINT
++} // namespace
++
++void WindowRenderControl::setEnabled(bool enabled) { ENABLED = enabled; }
++void WindowRenderControl::setMaxFps(int fps) { MAX_FPS = fps; }
++int WindowRenderControl::maxFps() { return MAX_FPS; }
++void WindowRenderControl::setFactory(WindowRenderControl* (*factory)()) { FACTORY = factory; }
++
++WindowRenderControl* WindowRenderControl::create() {
++	if (!ENABLED) return nullptr;
++
++	if (!FACTORY) {
++		qCInfo(logRenderControl) << "Render control is unavailable on this platform.";
++		return nullptr;
++	}
++
++	if (QQuickWindow::graphicsApi() != QSGRendererInterface::OpenGL) {
++		qCInfo(logRenderControl) << "Render control requires OpenGL.";
++		return nullptr;
++	}
++
++	return FACTORY();
++}
++
++// Use the window's scale; see QQuickWindow::effectiveDevicePixelRatio().
++QWindow* WindowRenderControl::renderWindow(QPoint* offset) {
++	if (offset) *offset = QPoint();
++	return this->window();
++}
++
++} // namespace qs::window
+diff --git a/src/window/rendercontrol.hpp b/src/window/rendercontrol.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..30ce595f630f64604c25f73db97dad8c8dad8d72
+--- /dev/null
++++ b/src/window/rendercontrol.hpp
+@@ -0,0 +1,29 @@
++#pragma once
++
++#include <qpoint.h>
++#include <qquickrendercontrol.h>
++#include <qtmetamacros.h>
++#include <qwindow.h>
++
++namespace qs::window {
++
++// Platform render loop, created by the registered factory.
++class WindowRenderControl: public QQuickRenderControl {
++	Q_OBJECT;
++
++public:
++	static void setEnabled(bool enabled);
++	static void setFactory(WindowRenderControl* (*factory)());
++	static WindowRenderControl* create();
++
++	// ActivSpot: most frames per second a window may present, 0 = no limit.
++	static void setMaxFps(int fps);
++	static int maxFps();
++
++	QWindow* renderWindow(QPoint* offset) override;
++
++	// Commit surface state even without a repaint; see WaylandRenderControl::commitWithoutFrame().
++	virtual void requestCommit() = 0;
++};
++
++} // namespace qs::window
+-- 
+2.98.0
+

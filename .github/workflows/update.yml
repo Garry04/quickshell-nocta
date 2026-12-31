@@ -1,0 +1,77 @@
+name: update
+# Every day: if upstream quickshell moved, put the patches on top of it, build
+# it, check it, and only then push. When a patch no longer applies or the build
+# breaks, nothing is pushed and an issue is opened instead.
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Build even if upstream didn't change
+        type: boolean
+        default: false
+permissions:
+  contents: write
+  issues: write
+concurrency: update
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    container: archlinux:base-devel
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Tools
+        run: pacman -Syu --noconfirm --needed git github-cli python
+      - uses: actions/checkout@v4
+      - name: Move the patches
+        id: move
+        env:
+          FORCE: ${{ inputs.force && '1' || '0' }}
+        run: |
+          git config --global --add safe.directory '*'
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          echo "why=The update script failed." > /tmp/why
+          rc=0; WORK=/tmp/source REPORT=/tmp/report ./update.sh || rc=$?
+          case $rc in
+            0) echo "changed=1" >> "$GITHUB_OUTPUT" ;;
+            10) echo "changed=0" >> "$GITHUB_OUTPUT" ;;
+            *) cp /tmp/report /tmp/why 2>/dev/null || true; exit 1 ;;
+          esac
+      - name: Build
+        if: steps.move.outputs.changed == '1'
+        run: |
+          echo "The patches apply, but the build failed." > /tmp/why
+          useradd -m build; echo 'build ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/build
+          cp -r . /home/build/pkg; chown -R build /home/build/pkg
+          # only what the build needs, not the runtime extras in depends=()
+          pacman -S --noconfirm --needed cpptrace jemalloc mesa qt6-declarative qt6-base qt6-svg libdrm \
+            libpipewire libxcb wayland cli11 cmake ninja qt6-shadertools qt6-wayland spirv-tools \
+            vulkan-headers wayland-protocols ttf-dejavu polkit
+          su build -c 'cd ~/pkg && makepkg --nodeps'
+      - name: Check
+        if: steps.move.outputs.changed == '1'
+        run: |
+          echo "It builds, but the check of the built binary failed." > /tmp/why
+          ./smoke.sh /home/build/pkg/pkg/*/usr/bin/quickshell
+      - name: Push
+        if: steps.move.outputs.changed == '1'
+        run: |
+          echo "Everything passed, but pushing failed." > /tmp/why
+          new=$(sed -n "s/^_commit='\(.*\)'/\1/p" PKGBUILD)
+          git add -A
+          git commit -m "Update to upstream ${new:0:9}"
+          git push
+          cd /tmp/source
+          git push --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" source:source
+      - name: Open an issue
+        if: failure()
+        run: |
+          title="Automatic update failed"
+          { cat /tmp/why; echo; echo "Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"; } > /tmp/body
+          n=$(gh issue list -R "$GITHUB_REPOSITORY" --state open --search "\"$title\" in:title" --json number --jq '.[0].number // empty')
+          if [ -n "$n" ]; then gh issue comment "$n" -R "$GITHUB_REPOSITORY" -F /tmp/body
+          else gh issue create -R "$GITHUB_REPOSITORY" -t "$title" -F /tmp/body; fi

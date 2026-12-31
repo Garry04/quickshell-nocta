@@ -1,0 +1,9 @@
+[Unit]
+Description=Build patched quickshell updates and offer to install them
+After=graphical-session.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/quickshell-patched/local-update.sh
+TimeoutStartSec=infinity
+IOSchedulingClass=idle
