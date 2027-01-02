@@ -29,7 +29,8 @@ namespace qs::launch {
 namespace {
 
 constexpr int MIN_FPS = 10;
-constexpr int MAX_FPS = 120;
+constexpr int MAX_FPS = 500;
+constexpr int DEFAULT_FPS = 120; // no file
 
 // Qt's own timer only takes whole milliseconds (120 fps -> 8 ms = 125/s).
 class FpsDriver: public QAnimationDriver {
@@ -48,7 +49,7 @@ private:
 };
 
 void applyAnimationFps(FpsDriver* driver, const QString& path) {
-	auto fps = MAX_FPS;
+	auto fps = DEFAULT_FPS;
 	QFile file(path);
 	if (file.open(QIODevice::ReadOnly)) {
 		bool ok = false;
