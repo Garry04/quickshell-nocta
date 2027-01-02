@@ -1,0 +1,145 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Garry04 <54540935+Garry04@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 14:35:23 +0100
+Subject: [PATCH] service/tray: handle when the watcher service is taken over
+
+Upstream PR #1554: https://github.com/quickshell-mirror/quickshell/pull/1554
+---
+ src/services/status_notifier/host.cpp    | 29 +++++++++++++++++
+ src/services/status_notifier/host.hpp    |  2 ++
+ src/services/status_notifier/watcher.cpp | 41 +++++++++++++++++++++++-
+ src/services/status_notifier/watcher.hpp |  2 ++
+ 4 files changed, 73 insertions(+), 1 deletion(-)
+
+diff --git a/src/services/status_notifier/host.cpp b/src/services/status_notifier/host.cpp
+index 0e4530ac6091a354adf7707f7ed0f55beba6b12c..4cd41012dd60ebc86b01c67a0cc3cd2e9fd17bb5 100644
+--- a/src/services/status_notifier/host.cpp
++++ b/src/services/status_notifier/host.cpp
+@@ -59,6 +59,13 @@ StatusNotifierHost::StatusNotifierHost(QObject* parent): QObject(parent) {
+ 	    &StatusNotifierHost::onWatcherUnregistered
+ 	);
+ 
++	QObject::connect(
++	    &this->serviceWatcher,
++	    &QDBusServiceWatcher::serviceOwnerChanged,
++	    this,
++	    &StatusNotifierHost::onWatcherOwnerChanged
++	);
++
+ 	this->serviceWatcher.addWatchedService("org.kde.StatusNotifierWatcher");
+ 	this->serviceWatcher.setConnection(bus);
+ 
+@@ -144,6 +151,28 @@ void StatusNotifierHost::onWatcherUnregistered() {
+ 	this->mItems.clear();
+ }
+ 
++void StatusNotifierHost::onWatcherOwnerChanged(
++    const QString& /*unused*/,
++    const QString& oldOwner,
++    const QString& newOwner
++) {
++	// When the watcher appears or goes away, serviceOwnerChanged is sent
++	// alongside serviceRegistered or serviceUnregistered. Those are handled by
++	// onWatcherRegistered and onWatcherUnregistered.
++	if (oldOwner.isEmpty()) return;
++	if (newOwner.isEmpty()) return;
++	if (oldOwner == newOwner) return;
++
++	// When the watcher is restarted directly, Qt only sends
++	// serviceOwnerChanged. When it is stopped and started again in two steps,
++	// Qt sends serviceUnregistered and then serviceRegistered. We do not
++	// receive those in the first case, so they are triggered manually here.
++	qCDebug(logStatusNotifierHost) << "StatusNotifierWatcher changed owner, refreshing items";
++
++	this->onWatcherUnregistered();
++	this->onWatcherRegistered();
++}
++
+ void StatusNotifierHost::onItemRegistered(const QString& item) {
+ 	if (this->mItems.contains(item)) {
+ 		qCDebug(logStatusNotifierHost).noquote()
+diff --git a/src/services/status_notifier/host.hpp b/src/services/status_notifier/host.hpp
+index ce84450cd8aea283e202041769409bb26d9ab71b..e2af67ded9e26978e49a7901e864d0c0d945af70 100644
+--- a/src/services/status_notifier/host.hpp
++++ b/src/services/status_notifier/host.hpp
+@@ -36,6 +36,8 @@ signals:
+ private slots:
+ 	void onWatcherRegistered();
+ 	void onWatcherUnregistered();
++	void
++	onWatcherOwnerChanged(const QString& service, const QString& oldOwner, const QString& newOwner);
+ 	void onItemRegistered(const QString& item);
+ 	void onItemUnregistered(const QString& item);
+ 	void onItemReady();
+diff --git a/src/services/status_notifier/watcher.cpp b/src/services/status_notifier/watcher.cpp
+index e5b841d8dbda8695603f5c0024a0e6a7d05847c2..97c529826160b7b7243d890ae14bcf16e2a3547d 100644
+--- a/src/services/status_notifier/watcher.cpp
++++ b/src/services/status_notifier/watcher.cpp
+@@ -42,7 +42,17 @@ StatusNotifierWatcher::StatusNotifierWatcher(QObject* parent): QObject(parent) {
+ 	    &StatusNotifierWatcher::onServiceUnregistered
+ 	);
+ 
+-	this->serviceWatcher.setWatchMode(QDBusServiceWatcher::WatchForUnregistration);
++	QObject::connect(
++	    &this->serviceWatcher,
++	    &QDBusServiceWatcher::serviceOwnerChanged,
++	    this,
++	    &StatusNotifierWatcher::onServiceOwnerChanged
++	);
++
++	// WatchForOwnerChange also reports ownership changes that do not pass
++	// through an unowned state, which is how a name that is handed over to
++	// another owner looks like.
++	this->serviceWatcher.setWatchMode(QDBusServiceWatcher::WatchForOwnerChange);
+ 	this->serviceWatcher.addWatchedService("org.kde.StatusNotifierWatcher");
+ 	this->serviceWatcher.setConnection(bus);
+ 
+@@ -100,6 +110,35 @@ void StatusNotifierWatcher::onServiceUnregistered(const QString& service) {
+ 	this->serviceWatcher.removeWatchedService(service);
+ }
+ 
++void StatusNotifierWatcher::onServiceOwnerChanged(
++    const QString& service,
++    const QString& oldOwner,
++    const QString& newOwner
++) {
++	// This handles one case only: another watcher took the name from us. The
++	// old owner has to be us and the new owner has to be somebody else.
++	if (service != "org.kde.StatusNotifierWatcher") return;
++	if (oldOwner != QDBusConnection::sessionBus().baseService()) return;
++	if (oldOwner == newOwner) return;
++
++	// We are not the watcher anymore. The items and hosts we track belong to
++	// the watcher that replaced us and are dropped below. tryRegister() will
++	// take the name back if it becomes free again.
++	qCDebug(logStatusNotifierWatcher) << "StatusNotifierWatcher name taken over by" << newOwner;
++
++	for (auto& item: this->items) {
++		this->serviceWatcher.removeWatchedService(item.split("/").at(0));
++	}
++
++	for (auto& host: this->hosts) {
++		this->serviceWatcher.removeWatchedService(host);
++	}
++
++	this->items.clear();
++	this->hosts.clear();
++	this->registered = false;
++}
++
+ bool StatusNotifierWatcher::isHostRegistered() const { // NOLINT
+ 	// no point ever returning false
+ 	return true;
+diff --git a/src/services/status_notifier/watcher.hpp b/src/services/status_notifier/watcher.hpp
+index 4f3c68f3562672a74083248c280fbebfe50e88e8..fcb9b1fd00abc55902923812115803728fadda3c 100644
+--- a/src/services/status_notifier/watcher.hpp
++++ b/src/services/status_notifier/watcher.hpp
+@@ -50,6 +50,8 @@ signals:
+ 
+ private slots:
+ 	void onServiceUnregistered(const QString& service);
++	void
++	onServiceOwnerChanged(const QString& service, const QString& oldOwner, const QString& newOwner);
+ 
+ private:
+ 	QString qualifiedItem(const QString& item);

@@ -11,7 +11,7 @@ _prefix='illogical-impulse'
 _pkgname=quickshell
 pkgname="$_prefix-$_pkgname-git"
 pkgver=0.1.0.r1
-pkgrel=12
+pkgrel=14
 pkgdesc="$_pkgname-git pinned commit and extra deps for $_prefix"
 arch=(x86_64 aarch64)
 url='https://git.outfoxxed.me/quickshell/quickshell'
@@ -60,7 +60,7 @@ provides=("$_pkgname" "$_pkgname-git")
 conflicts=("$_pkgname" "$_pkgname-git")
 
 _pkgsrc="$_pkgname"
-_patches=(monitorcrash.patch partialredraw.patch diskcache.patch rewatch.patch watchjs.patch notifimage.patch)
+_patches=(monitorcrash.patch partialredraw.patch diskcache.patch rewatch.patch watchjs.patch notifimage.patch hyprsocket.patch hyprreconnect.patch hyprtitles.patch pwteardown.patch pwerrors.patch pwdefault.patch btremove.patch trayowner.patch trayrace.patch idletimeout.patch notifids.patch hyprghosts.patch)
 source=("$_pkgsrc::git+https://github.com/quickshell-mirror/quickshell.git#commit=$_commit"
   quickshell-check.hook
   "${_patches[@]}")

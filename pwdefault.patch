@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Garry04 <54540935+Garry04@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 14:35:23 +0100
+Subject: [PATCH] pipewire: recover default sink/source when a node is
+ re-created
+
+Upstream PR #1302: https://github.com/quickshell-mirror/quickshell/pull/1302
+---
+ src/services/pipewire/defaults.cpp | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/src/services/pipewire/defaults.cpp b/src/services/pipewire/defaults.cpp
+index b9c8e3559c0e463bc5c7a819bc8526bc521242aa..f3e3478d1cd1e5b71653ac10793f6ec4a03d6539 100644
+--- a/src/services/pipewire/defaults.cpp
++++ b/src/services/pipewire/defaults.cpp
+@@ -241,6 +241,14 @@ void PwDefaultTracker::onDefaultSinkDestroyed() {
+ 	qCInfo(logDefaults) << "Default sink destroyed.";
+ 	this->mDefaultSink = nullptr;
+ 	emit this->defaultSinkChanged();
++
++	// Nodes are re-created with the same name in practice (a bluetooth transport being
++	// re-established, a card profile change, ...). If the replacement node is already
++	// registered at this point, no further update for default.audio.sink will arrive,
++	// so resolve it again here instead of leaving the default sink null forever.
++	if (auto* node = this->registry->findNodeByName(this->mDefaultSinkName)) {
++		this->setDefaultSink(node);
++	}
+ }
+ 
+ void PwDefaultTracker::setDefaultSinkName(const QString& name) {
+@@ -282,6 +290,11 @@ void PwDefaultTracker::onDefaultSourceDestroyed() {
+ 	qCInfo(logDefaults) << "Default source destroyed.";
+ 	this->mDefaultSource = nullptr;
+ 	emit this->defaultSourceChanged();
++
++	// See onDefaultSinkDestroyed.
++	if (auto* node = this->registry->findNodeByName(this->mDefaultSourceName)) {
++		this->setDefaultSource(node);
++	}
+ }
+ 
+ void PwDefaultTracker::setDefaultSourceName(const QString& name) {

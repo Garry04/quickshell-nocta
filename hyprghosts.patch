@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Garry04 <54540935+Garry04@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 14:35:44 +0100
+Subject: [PATCH] hyprland/ipc: don't bring back windows that already closed
+
+Upstream PR #1490: https://github.com/quickshell-mirror/quickshell/pull/1490
+---
+ src/wayland/hyprland/ipc/connection.cpp | 10 ++++++++++
+ src/wayland/hyprland/ipc/connection.hpp |  4 ++++
+ 2 files changed, 14 insertions(+)
+
+diff --git a/src/wayland/hyprland/ipc/connection.cpp b/src/wayland/hyprland/ipc/connection.cpp
+index 0a87cb6f9399cc1a3b74dad374910beec8ce8310..19196d2fc453c7b4b5fdfd0d1c164173564e83a0 100644
+--- a/src/wayland/hyprland/ipc/connection.cpp
++++ b/src/wayland/hyprland/ipc/connection.cpp
+@@ -527,6 +527,8 @@ void HyprlandIpc::onEvent(HyprlandIpcEvent* event) {
+ 
+ 		if (!ok) return;
+ 
++		this->closedDuringToplevelRequest.remove(windowAddress);
++
+ 		auto workspaceName = QString::fromUtf8(args.at(1));
+ 		auto windowClass = QString::fromUtf8(args.at(2));
+ 		auto windowTitle = QString::fromUtf8(args.at(3));
+@@ -558,6 +560,8 @@ void HyprlandIpc::onEvent(HyprlandIpcEvent* event) {
+ 
+ 		if (!ok) return;
+ 
++		if (this->requestingToplevels) this->closedDuringToplevelRequest.insert(windowAddress);
++
+ 		const auto& mList = this->mToplevels.valueList();
+ 		auto toplevelIter = std::ranges::find_if(mList, [&](HyprlandToplevel* m) {
+ 			return m->address() == windowAddress;
+@@ -800,6 +804,7 @@ void HyprlandIpc::refreshToplevels() {
+ 
+ 	this->makeRequest("j/clients", [this, knownAddresses](bool success, const QByteArray& resp) {
+ 		this->requestingToplevels = false;
++		const auto closed = std::exchange(this->closedDuringToplevelRequest, {});
+ 		if (!success) return;
+ 
+ 		qCDebug(logHyprlandIpc) << "Parsing j/clients response";
+@@ -825,6 +830,11 @@ void HyprlandIpc::refreshToplevels() {
+ 			auto* toplevel = toplevelsIter == mList.end() ? nullptr : *toplevelsIter;
+ 			auto exists = toplevel != nullptr;
+ 
++			if (!exists && closed.contains(address)) {
++				qCDebug(logHyprlandIpc) << "Skipping j/clients entry for closed window" << address;
++				continue;
++			}
++
+ 			if (!exists) toplevel = new HyprlandToplevel(this);
+ 			auto* oldWorkspace = toplevel->bindableWorkspace().value();
+ 			toplevel->updateFromObject(object);
+diff --git a/src/wayland/hyprland/ipc/connection.hpp b/src/wayland/hyprland/ipc/connection.hpp
+index fa04004447907f49dd6a9fcc110cfb213433f1af..4983f178c0ba804cf65e74e2024bce82f77454bf 100644
+--- a/src/wayland/hyprland/ipc/connection.hpp
++++ b/src/wayland/hyprland/ipc/connection.hpp
+@@ -9,6 +9,7 @@
+ #include <qobject.h>
+ #include <qproperty.h>
+ #include <qqmlintegration.h>
++#include <qset.h>
+ #include <qtimer.h>
+ #include <qtmetamacros.h>
+ #include <qtypes.h>
+@@ -149,6 +150,9 @@ private:
+ 	bool requestingMonitors = false;
+ 	bool requestingWorkspaces = false;
+ 	bool requestingToplevels = false;
++	// The j/clients response can be older than a closewindow event already handled, so it
++	// must not recreate those windows.
++	QSet<quint64> closedDuringToplevelRequest;
+ 	bool monitorsRequested = false;
+ 
+ 	ObjectModel<HyprlandMonitor> mMonitors {this};

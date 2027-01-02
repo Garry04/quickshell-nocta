@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Garry04 <54540935+Garry04@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 14:35:23 +0100
+Subject: [PATCH] service/tray: fix watcher missing items that exit during
+ registration
+
+Upstream PR #1191: https://github.com/quickshell-mirror/quickshell/pull/1191
+---
+ src/services/status_notifier/watcher.cpp | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/src/services/status_notifier/watcher.cpp b/src/services/status_notifier/watcher.cpp
+index 97c529826160b7b7243d890ae14bcf16e2a3547d..1f7d24363fb5c735e7485037b72b7fef94bed86f 100644
+--- a/src/services/status_notifier/watcher.cpp
++++ b/src/services/status_notifier/watcher.cpp
+@@ -153,13 +153,16 @@ void StatusNotifierWatcher::RegisterStatusNotifierHost(const QString& host) {
+ 		return;
+ 	}
+ 
++	// Watch first, so the host cannot exit unnoticed before it is tracked.
++	this->serviceWatcher.addWatchedService(host);
++
+ 	if (!QDBusConnection::sessionBus().interface()->serviceOwner(host).isValid()) {
+ 		qCWarning(logStatusNotifierWatcher).noquote()
+ 		    << "Ignoring invalid StatusNotifierHost registration of" << host << "to watcher";
++		this->serviceWatcher.removeWatchedService(host);
+ 		return;
+ 	}
+ 
+-	this->serviceWatcher.addWatchedService(host);
+ 	this->hosts.push_back(host);
+ 	qCDebug(logStatusNotifierWatcher).noquote()
+ 	    << "Registered StatusNotifierHost" << host << "to watcher";
+@@ -176,13 +179,16 @@ void StatusNotifierWatcher::RegisterStatusNotifierItem(const QString& item) {
+ 		return;
+ 	}
+ 
++	// Watch first, so the item cannot exit unnoticed before it is tracked.
++	this->serviceWatcher.addWatchedService(service);
++
+ 	if (!QDBusConnection::sessionBus().interface()->serviceOwner(service).isValid()) {
+ 		qCWarning(logStatusNotifierWatcher).noquote()
+ 		    << "Ignoring invalid StatusNotifierItem registration of" << qualifiedItem << "to watcher";
++		this->serviceWatcher.removeWatchedService(service);
+ 		return;
+ 	}
+ 
+-	this->serviceWatcher.addWatchedService(service);
+ 	this->items.push_back(qualifiedItem);
+ 
+ 	qCDebug(logStatusNotifierWatcher).noquote()

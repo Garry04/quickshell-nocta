@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Garry04 <54540935+Garry04@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 14:35:23 +0100
+Subject: [PATCH] service/notifications: don't reuse ids across server restarts
+
+Upstream PR #1617: https://github.com/quickshell-mirror/quickshell/pull/1617
+---
+ src/services/notifications/server.cpp | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/src/services/notifications/server.cpp b/src/services/notifications/server.cpp
+index 19190121448557ae4a18bab5d7836ffb6d8162ea..f4ed0caca80b85ae7ac5770c7c1a74193bb82dc3 100644
+--- a/src/services/notifications/server.cpp
++++ b/src/services/notifications/server.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include <qcontainerfwd.h>
+ #include <qcoreapplication.h>
++#include <qdatetime.h>
+ #include <qdbusconnection.h>
+ #include <qdbusmetatype.h>
+ #include <qdbusservicewatcher.h>
+@@ -26,6 +27,10 @@ namespace qs::service::notifications {
+ QS_LOGGING_CATEGORY(logNotifications, "quickshell.service.notifications", QtWarningMsg);
+ 
+ NotificationServer::NotificationServer() {
++	// Clients may still hold ids from a previous server process (no NotificationClosed is
++	// sent for them), so start above them instead of at 1.
++	this->nextId = static_cast<quint32>(QDateTime::currentSecsSinceEpoch());
++
+ 	qDBusRegisterMetaType<DBusNotificationImage>();
+ 
+ 	new DBusNotificationServer(this);
+@@ -188,6 +193,8 @@ uint NotificationServer::Notify(
+ 	auto old = notification != nullptr;
+ 
+ 	if (!notification) {
++		// 0 means "no replacement" in Notify
++		if (this->nextId == 0) this->nextId = 1;
+ 		notification = new Notification(this->nextId++, this);
+ 		QQmlEngine::setObjectOwnership(notification, QQmlEngine::CppOwnership);
+ 	}

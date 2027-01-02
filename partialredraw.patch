@@ -1,13 +1,13 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Garry04 <54540935+Garry04@users.noreply.github.com>
 Date: Thu, 31 Dec 2026 15:28:55 +0100
-Subject: [PATCH] wayland: render control with partial damage, 120 fps cap
+Subject: [PATCH] wayland: render control with partial damage, frame rate cap
 
 Render control and damage tracking are quickshell-mirror/quickshell#1448
 by bbedward. On top of that:
 
 - QS_ANIMATION_FPS_FILE names a file with the animation rate, applied live
-  and never above 120. Exact timer instead of Qt's whole milliseconds.
+  (10 to 500). Exact timer instead of Qt's whole milliseconds.
 - No window presents more often than that rate, with or without render
   control.
 - QS_RENDER_CONTROL=1 turns render control on. Not passed on to children.
@@ -16,7 +16,7 @@ by bbedward. On top of that:
 ---
  CMakeLists.txt                         |   7 +
  src/launch/CMakeLists.txt              |   3 +-
- src/launch/animfps.cpp                 |  93 ++++
+ src/launch/animfps.cpp                 |  94 ++++
  src/launch/animfps.hpp                 |  10 +
  src/launch/launch.cpp                  |  15 +
  src/wayland/CMakeLists.txt             |  11 +-
@@ -40,7 +40,7 @@ by bbedward. On top of that:
  src/window/proxywindow.hpp             |  26 +-
  src/window/rendercontrol.cpp           |  48 ++
  src/window/rendercontrol.hpp           |  29 ++
- 26 files changed, 1857 insertions(+), 20 deletions(-)
+ 26 files changed, 1858 insertions(+), 20 deletions(-)
  create mode 100644 src/launch/animfps.cpp
  create mode 100644 src/launch/animfps.hpp
  create mode 100644 src/wayland/rendercontrol.cpp
@@ -96,10 +96,10 @@ index 4db11bf061b3ac152c2a0af666785a92ace20d6e..49c97585be3d4abde5a34afbc0c788d2
  qs_add_pchset(launch
 diff --git a/src/launch/animfps.cpp b/src/launch/animfps.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..cc884d01af274b89a18e4644997e31c79f3f4f64
+index 0000000000000000000000000000000000000000..79616732b71aca698dbe1b6a339a3baf171cec0c
 --- /dev/null
 +++ b/src/launch/animfps.cpp
-@@ -0,0 +1,93 @@
+@@ -0,0 +1,94 @@
 +// Animation frame-rate cap (local patch for ActivSpot).
 +//
 +// QS_ANIMATION_FPS_FILE names a file holding one number: how many times a
@@ -131,7 +131,8 @@ index 0000000000000000000000000000000000000000..cc884d01af274b89a18e4644997e31c7
 +namespace {
 +
 +constexpr int MIN_FPS = 10;
-+constexpr int MAX_FPS = 120;
++constexpr int MAX_FPS = 500;
++constexpr int DEFAULT_FPS = 120; // no file
 +
 +// Qt's own timer only takes whole milliseconds (120 fps -> 8 ms = 125/s).
 +class FpsDriver: public QAnimationDriver {
@@ -150,7 +151,7 @@ index 0000000000000000000000000000000000000000..cc884d01af274b89a18e4644997e31c7
 +};
 +
 +void applyAnimationFps(FpsDriver* driver, const QString& path) {
-+	auto fps = MAX_FPS;
++	auto fps = DEFAULT_FPS;
 +	QFile file(path);
 +	if (file.open(QIODevice::ReadOnly)) {
 +		bool ok = false;

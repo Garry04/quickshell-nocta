@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Garry04 <54540935+Garry04@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 14:35:23 +0100
+Subject: [PATCH] hyprland/ipc: use deleteLater for request socket
+
+Upstream PR #1538: https://github.com/quickshell-mirror/quickshell/pull/1538
+---
+ src/wayland/hyprland/ipc/connection.cpp | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/src/wayland/hyprland/ipc/connection.cpp b/src/wayland/hyprland/ipc/connection.cpp
+index c2884266d89c38ceadd2db704ce3935f55775448..deb161b309d1c92f7c5739a5a8188d7606be486a 100644
+--- a/src/wayland/hyprland/ipc/connection.cpp
++++ b/src/wayland/hyprland/ipc/connection.cpp
+@@ -187,10 +187,11 @@ void HyprlandIpc::makeRequest(
+ 	qCDebug(logHyprlandIpc) << "Making request:" << request;
+ 
+ 	auto connectedCallback = [this, request, requestSocket, callback]() {
+-		auto responseCallback = [requestSocket, callback]() {
++		auto responseCallback = [this, requestSocket, callback]() {
+ 			auto response = requestSocket->readAll();
+ 			callback(true, std::move(response));
+-			delete requestSocket;
++			QObject::disconnect(requestSocket, nullptr, this, nullptr);
++			requestSocket->deleteLater();
+ 		};
+ 
+ 		QObject::connect(requestSocket, &QLocalSocket::readyRead, this, responseCallback);

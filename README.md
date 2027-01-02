@@ -5,11 +5,23 @@
 | Patch | What it does |
 |---|---|
 | `monitorcrash.patch` | Fixes a crash when a hidden window or its monitor comes back. [Upstream #1442](https://github.com/quickshell-mirror/quickshell/pull/1442) by afonsojramos. Not needed from Qt 6.12.2 |
-| `partialredraw.patch` | Tells the compositor which part of a window changed. [Upstream #1448](https://github.com/quickshell-mirror/quickshell/pull/1448) by bbedward, plus the 120 fps cap and a non-blocking GPU wait for NVIDIA |
+| `partialredraw.patch` | Tells the compositor which part of a window changed. [Upstream #1448](https://github.com/quickshell-mirror/quickshell/pull/1448) by bbedward, plus a frame rate cap and a non-blocking GPU wait for NVIDIA |
 | `diskcache.patch` | Keeps compiled QML on disk, for configs with `//@ pragma DiskCache`. [Upstream #1049](https://github.com/quickshell-mirror/quickshell/pull/1049) by bbedward |
 | `rewatch.patch` | Fixes edits that didn't trigger a reload. [Upstream #1335](https://github.com/quickshell-mirror/quickshell/pull/1335) by Aeysol |
 | `watchjs.patch` | Reloads when an imported `.js` file changes. [Upstream #1407](https://github.com/quickshell-mirror/quickshell/pull/1407) by Ybucaille |
 | `notifimage.patch` | Handles broken notification images. [Upstream #1636](https://github.com/quickshell-mirror/quickshell/pull/1636) by FilipNowakowicz |
+| `hyprsocket.patch` | Fixes a crash when Hyprland answers a request. [Upstream #1538](https://github.com/quickshell-mirror/quickshell/pull/1538) by LordMikkel |
+| `hyprreconnect.patch` | Reconnects to Hyprland when its event connection drops, instead of freezing workspaces and windows. [Upstream #1560](https://github.com/quickshell-mirror/quickshell/pull/1560) by vaknin |
+| `hyprtitles.patch` | No ghost entries for windows that never opened (Steam). [Upstream #1465](https://github.com/quickshell-mirror/quickshell/pull/1465) by immindich |
+| `hyprghosts.patch` | No ghost entries for windows that just closed. [Upstream #1490](https://github.com/quickshell-mirror/quickshell/pull/1490) by samanyudas |
+| `pwteardown.patch` | Fixes a crash when the PipeWire connection drops. [Upstream #1460](https://github.com/quickshell-mirror/quickshell/pull/1460) by DanteCpp |
+| `pwerrors.patch` | An error on one audio device no longer drops all of them. [Upstream #1478](https://github.com/quickshell-mirror/quickshell/pull/1478) by GonzFC |
+| `pwdefault.patch` | Finds the default speaker or microphone again after it is re-created (Bluetooth). [Upstream #1302](https://github.com/quickshell-mirror/quickshell/pull/1302) by TrafficDemotion |
+| `btremove.patch` | Fixes a crash when a Bluetooth device is removed. [Upstream #1059](https://github.com/quickshell-mirror/quickshell/pull/1059) by andckadir |
+| `trayowner.patch` | No duplicate tray icons after the tray service restarts. [Upstream #1554](https://github.com/quickshell-mirror/quickshell/pull/1554) by sujoshua |
+| `trayrace.patch` | No dead tray icons from apps that quit while registering. [Upstream #1191](https://github.com/quickshell-mirror/quickshell/pull/1191) by diogochaves |
+| `idletimeout.patch` | Idle detection keeps working after its timeout changes. [Upstream #1097](https://github.com/quickshell-mirror/quickshell/pull/1097) by voglster |
+| `notifids.patch` | Notification ids aren't reused after a restart. [Upstream #1617](https://github.com/quickshell-mirror/quickshell/pull/1617) by faryvojnik |
 
 The full patched source is on the [`source`](../../tree/source) branch.
 
@@ -36,7 +48,7 @@ Measured on 2026-12-31 with one large real-world bar config, in a hidden Hyprlan
 
 | Variable | Effect |
 |---|---|
-| `QS_ANIMATION_FPS_FILE=/path` | A file with the frame rate, read live. Never goes above 120. Needs `QSG_RENDER_LOOP=basic` |
+| `QS_ANIMATION_FPS_FILE=/path` | A file with the frame rate, read live. 10 to 500, 120 without a file. Needs `QSG_RENDER_LOOP=basic` |
 | `QS_RENDER_CONTROL=1` | Turns on partial redraw (Wayland + OpenGL) |
 
 ## Install

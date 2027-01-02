@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Garry04 <54540935+Garry04@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 14:35:23 +0100
+Subject: [PATCH] bluetooth: use deleteLater on device removal
+
+Upstream PR #1059: https://github.com/quickshell-mirror/quickshell/pull/1059
+---
+ src/bluetooth/bluez.cpp | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/src/bluetooth/bluez.cpp b/src/bluetooth/bluez.cpp
+index f2c4300d2f2a0b6d2e7f3414202d4eafa0b1d6bc..b758c2b73e0a90b9c5e15b275564ae19f3a54b57 100644
+--- a/src/bluetooth/bluez.cpp
++++ b/src/bluetooth/bluez.cpp
+@@ -135,7 +135,7 @@ void Bluez::onInterfacesRemoved(const QDBusObjectPath& path, const QStringList&
+ 			this->mAdapterMap.remove(path.path());
+ 			this->mAdapters.removeObject(adapter);
+ 			this->updateDefaultAdapter();
+-			delete adapter;
++			adapter->deleteLater();
+ 		}
+ 	} else if (auto* device = this->mDeviceMap.value(path.path())) {
+ 		if (interfaces.contains("org.bluez.Device1")) {
+@@ -147,7 +147,7 @@ void Bluez::onInterfacesRemoved(const QDBusObjectPath& path, const QStringList&
+ 
+ 			this->mDeviceMap.remove(path.path());
+ 			this->mDevices.removeObject(device);
+-			delete device;
++			device->deleteLater();
+ 		} else {
+ 			for (const auto& interface: interfaces) {
+ 				device->removeInterface(interface);

@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Garry04 <54540935+Garry04@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 14:35:23 +0100
+Subject: [PATCH] hyprland/ipc: don't preemptively create toplevel on
+ windowtitlev2
+
+Upstream PR #1465: https://github.com/quickshell-mirror/quickshell/pull/1465
+---
+ src/wayland/hyprland/ipc/connection.cpp | 17 ++++++++++++-----
+ 1 file changed, 12 insertions(+), 5 deletions(-)
+
+diff --git a/src/wayland/hyprland/ipc/connection.cpp b/src/wayland/hyprland/ipc/connection.cpp
+index 5f4def8bb840a97334fd49d15429273887c5f4ff..0a87cb6f9399cc1a3b74dad374910beec8ce8310 100644
+--- a/src/wayland/hyprland/ipc/connection.cpp
++++ b/src/wayland/hyprland/ipc/connection.cpp
+@@ -617,12 +617,19 @@ void HyprlandIpc::onEvent(HyprlandIpcEvent* event) {
+ 
+ 		if (!ok) return;
+ 
+-		// It happens that Hyprland sends windowtitlev2 events before event
+-		// "openwindow" is emitted, so let's preemptively create it
+-		auto* toplevel = this->findToplevelByAddress(windowAddress, true);
++		// Hyprland can send windowtitlev2 events before emitting
++		// openwindow. However, the openwindow event will overwrite
++		// the title anyway, so it's not necessary to preemptively
++		// create the toplevel. Doing so can leave stale toplevel
++		// entries if an application sets the title of a window that
++		// it never maps (Steam does this). Hyprland never sends
++		// closewindow for a window which was never mapped, so the
++		// entry will stay in the Hyprland.toplevels when the window
++		// is destroyed
++		auto* toplevel = this->findToplevelByAddress(windowAddress, false);
+ 		if (!toplevel) {
+-			qCWarning(logHyprlandIpc) << "Got windowtitlev2 event for client with address"
+-			                          << windowAddress << "which was not previously tracked.";
++			qCDebug(logHyprlandIpc) << "Got windowtitlev2 event for client with address" << windowAddress
++			                        << "which was not previously tracked.";
+ 			return;
+ 		}
+ 
